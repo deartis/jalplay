@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import '../services/click_service.dart';
 
 enum WheelRegion { menu, rewind, playPause, fastForward, center }
@@ -137,7 +137,7 @@ class _ClickWheelState extends State<ClickWheel>
     _isSeekHoldActive = false;
 
     if (region == WheelRegion.center) {
-      _centerLongPressTimer = Timer(const Duration(milliseconds: 600), () {
+      _centerLongPressTimer = Timer(const Duration(milliseconds: 500), () {
         if (mounted && _pressedRegion == WheelRegion.center) {
           setState(() {
             _isLongPressActive = true;
@@ -418,7 +418,7 @@ class _ClickWheelPainter extends CustomPainter {
       ..close();
 
     final paint = Paint()
-      ..color = const Color(0xFF0071C5).withValues(alpha: 0.3)
+      ..color = (labelColor ?? const Color(0xFF0071C5)).withValues(alpha: 0.25)
       ..style = PaintingStyle.fill;
     canvas.drawPath(path, paint);
   }
@@ -540,5 +540,9 @@ class _ClickWheelPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_ClickWheelPainter oldDelegate) =>
-      oldDelegate.pressedRegion != pressedRegion;
+      oldDelegate.pressedRegion != pressedRegion ||
+      oldDelegate.labelColor != labelColor ||
+      !listEquals(oldDelegate.wheelGradientColors, wheelGradientColors) ||
+      !listEquals(
+          oldDelegate.centerButtonGradientColors, centerButtonGradientColors);
 }

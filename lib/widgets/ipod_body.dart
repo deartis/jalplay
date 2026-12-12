@@ -1,10 +1,11 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import '../models/song.dart';
 import '../providers/player_provider.dart';
 import '../screens/search_screen.dart';
+import '../services/click_service.dart';
+import '../services/intent_service.dart';
 import 'click_wheel.dart';
 import 'menu_list.dart';
 import 'now_playing.dart';
@@ -19,8 +20,13 @@ enum MenuScreen {
   artistSongs,
   albums,
   albumSongs,
+  genres,
+  genreSongs,
+  folders,
+  folderSongs,
   search,
   nowPlaying,
+  queue,
   favorites,
   playlists,
   playlistSongs,
@@ -29,7 +35,19 @@ enum MenuScreen {
   about,
 }
 
-enum _OverlayType { none, songActions, playlistPicker, createPlaylist, confirmDeletePlaylist, confirmRemovePlaylistSong }
+enum _OverlayType {
+  none,
+  songActions,
+  playlistPicker,
+  createPlaylist,
+  playlistActions,
+  renamePlaylist,
+  playlistSongActions,
+  queueSongActions,
+  confirmDeletePlaylist,
+  confirmRemovePlaylistSong,
+  confirmReset,
+}
 
 class IpodBody extends StatefulWidget {
   const IpodBody({super.key});
@@ -43,9 +61,14 @@ class _IpodBodyState extends State<IpodBody> {
   int _selectedIndex = 0;
   String? _selectedArtist;
   String? _selectedAlbum;
+  String? _selectedGenre;
+  String? _selectedFolder;
 
   bool _showVolumeOverlay = false;
   Timer? _volumeOverlayTimer;
+
+  bool _isScrubbing = false;
+  Timer? _scrubModeTimer;
 
   bool _showSeekOverlay = false;
   String _seekOverlayText = '';
@@ -55,16 +78,23 @@ class _IpodBodyState extends State<IpodBody> {
   final List<MenuScreen> _history = [];
   bool _slidingForward = true;
 
+  // Search state
+  final GlobalKey<SearchScreenState> _searchKey = GlobalKey<SearchScreenState>();
+  int _searchResultsCount = 0;
+
   // Settings state
   String? _settingsCategory;
-  bool _showConfirmReset = false;
 
-  // Playlist state
+  // Playlist & overlay state
   String? _selectedPlaylist;
   _OverlayType _overlay = _OverlayType.none;
   int _overlaySongId = 0;
+  Song? _overlaySong;
+  int _overlayItemIndex = 0;
   int _overlayPlaylistIndex = 0;
   String _createPlaylistName = '';
+  final TextEditingController _playlistNameController = TextEditingController();
+  String? _playlistToEdit;
   String? _playlistToDelete;
   Song? _songToRemove;
   Timer? _overlayTimer;
@@ -73,6 +103,7 @@ class _IpodBodyState extends State<IpodBody> {
     'Música',
     'Buscar',
     'Tocando Agora',
+    'Fila (A Seguir)',
     'Configurações',
     'Desligar',
   ];
@@ -80,13 +111,18 @@ class _IpodBodyState extends State<IpodBody> {
     'Todas as Músicas',
     'Artistas',
     'Álbuns',
+    'Gêneros',
+    'Pastas',
     'Favoritos',
     'Playlists',
   ];
   final List<String> _settingsMenuItems = [
     'Temporizador',
+    'Equalizador',
     'Ordenar',
     'Tema do iPod',
+    'Som de Clique',
+    'Vibração',
     'Atualizar Biblioteca',
     'Sobre',
     'Redefinir Ajustes',
@@ -94,16 +130,20 @@ class _IpodBodyState extends State<IpodBody> {
 
   final Map<String, List<String>> _settingsOptions = {
     'sleepTimer': sleepTimerLabels,
+    'equalizer': equalizerPresetLabels,
     'sorting': sortFieldLabels,
     'ipodTheme': ['Clássico', 'Grafite', 'Azul Cobalto', 'Rosa Pink', 'U2 Edition', 'Roxo Ametista'],
   };
 
-  bool _showFavFeedback = false;
-  bool _isAddedFav = false;
-  Timer? _favFeedbackTimer;
+  bool _showFeedback = false;
+  String _feedbackText = '';
+  IconData _feedbackIcon = Icons.check_circle_outline;
+  Color? _feedbackIconColor;
+  Timer? _feedbackTimer;
 
   PlayerProvider? _playerProvider;
   int? _lastSongId;
+  StreamSubscription<ExternalAudioRequest>? _intentSub;
 
   @override
   void initState() {
@@ -116,6 +156,32 @@ class _IpodBodyState extends State<IpodBody> {
     if (_playerProvider?.currentSong != null) {
       _screen = MenuScreen.nowPlaying;
       _history.add(MenuScreen.main);
+    }
+
+    _listenExternalAudioIntents();
+  }
+
+  void _listenExternalAudioIntents() {
+    final intentService = IntentService();
+    intentService.getInitialAudio().then((req) {
+      if (req != null && mounted) {
+        _handleExternalAudio(req);
+      }
+    });
+    _intentSub = intentService.onAudioStream.listen((req) {
+      if (mounted) {
+        _handleExternalAudio(req);
+      }
+    });
+  }
+
+  Future<void> _handleExternalAudio(ExternalAudioRequest req) async {
+    final provider = _playerProvider;
+    if (provider == null) return;
+    await provider.playExternalUri(req.uri, title: req.title);
+    if (!mounted) return;
+    if (_screen != MenuScreen.nowPlaying) {
+      _navigateTo(MenuScreen.nowPlaying);
     }
   }
 
@@ -136,6 +202,11 @@ class _IpodBodyState extends State<IpodBody> {
   }
 
   int _getInitialSelectedIndexForScreen(MenuScreen screen, PlayerProvider provider) {
+    if (screen == MenuScreen.queue) {
+      if (provider.currentQueue.isEmpty) return 0;
+      return provider.currentIndex.clamp(0, provider.currentQueue.length - 1);
+    }
+
     final current = provider.currentSong;
     if (current == null) return 0;
     
@@ -162,6 +233,24 @@ class _IpodBodyState extends State<IpodBody> {
           return idx >= 0 ? idx : 0;
         }
         return 0;
+
+      case MenuScreen.genreSongs:
+        if (_selectedGenre != null) {
+          final songs = provider.songsByGenre(_selectedGenre!);
+          if (songs.isEmpty) return 0;
+          final idx = songs.indexWhere((s) => s.id == current.id);
+          return idx >= 0 ? idx : 0;
+        }
+        return 0;
+
+      case MenuScreen.folderSongs:
+        if (_selectedFolder != null) {
+          final songs = provider.songsByFolder(_selectedFolder!);
+          if (songs.isEmpty) return 0;
+          final idx = songs.indexWhere((s) => s.id == current.id);
+          return idx >= 0 ? idx : 0;
+        }
+        return 0;
         
       case MenuScreen.favorites:
         final songs = provider.favoriteSongs;
@@ -183,7 +272,22 @@ class _IpodBodyState extends State<IpodBody> {
     }
   }
 
+  void _exitScrubMode() {
+    _scrubModeTimer?.cancel();
+    _isScrubbing = false;
+  }
+
+  void _scheduleScrubModeExit() {
+    _scrubModeTimer?.cancel();
+    _scrubModeTimer = Timer(const Duration(seconds: 5), () {
+      if (mounted && _isScrubbing) {
+        setState(() => _isScrubbing = false);
+      }
+    });
+  }
+
   void _navigateTo(MenuScreen screen) {
+    _exitScrubMode();
     setState(() {
       _slidingForward = true;
       _history.add(_screen);
@@ -195,6 +299,7 @@ class _IpodBodyState extends State<IpodBody> {
 
   void _navigateBack() {
     if (_history.isEmpty) return;
+    _exitScrubMode();
     setState(() {
       _slidingForward = false;
       _screen = _history.removeLast();
@@ -227,13 +332,38 @@ class _IpodBodyState extends State<IpodBody> {
                     : provider.songs)
                 .length -
             1;
+      case MenuScreen.genres: {
+        final count = provider.genres.length;
+        return count == 0 ? 0 : count - 1;
+      }
+      case MenuScreen.genreSongs: {
+        final count = (_selectedGenre != null
+                ? provider.songsByGenre(_selectedGenre!)
+                : provider.songs)
+            .length;
+        return count == 0 ? 0 : count - 1;
+      }
+      case MenuScreen.folders: {
+        final count = provider.folderPaths.length;
+        return count == 0 ? 0 : count - 1;
+      }
+      case MenuScreen.folderSongs: {
+        final count = (_selectedFolder != null
+                ? provider.songsByFolder(_selectedFolder!)
+                : provider.songs)
+            .length;
+        return count == 0 ? 0 : count - 1;
+      }
+      case MenuScreen.queue: {
+        final count = provider.currentQueue.length;
+        return count == 0 ? 0 : count - 1;
+      }
       case MenuScreen.favorites:
         final count = provider.favoriteSongs.length;
         return count == 0 ? 0 : count - 1;
-      case MenuScreen.playlists: {
-        final names = provider.playlistNames;
-        return names.isEmpty ? 0 : names.length - 1;
-      }
+      case MenuScreen.playlists:
+        // Index 0 is '+ Nova Playlist'; 1..N are saved playlists.
+        return provider.playlistNames.length;
       case MenuScreen.playlistSongs: {
         final songs = _selectedPlaylist != null
             ? provider.getPlaylistSongs(_selectedPlaylist!)
@@ -245,8 +375,9 @@ class _IpodBodyState extends State<IpodBody> {
       case MenuScreen.settingsOptions:
         final options = _settingsOptions[_settingsCategory];
         return (options?.length ?? 1) - 1;
-      case MenuScreen.about:
       case MenuScreen.search:
+        return _searchResultsCount == 0 ? 0 : _searchResultsCount - 1;
+      case MenuScreen.about:
       case MenuScreen.nowPlaying:
         return 0;
     }
@@ -255,23 +386,28 @@ class _IpodBodyState extends State<IpodBody> {
   @override
   void dispose() {
     _playerProvider?.removeListener(_onPlayerProviderChanged);
+    _intentSub?.cancel();
     _volumeOverlayTimer?.cancel();
+    _scrubModeTimer?.cancel();
     _seekOverlayTimer?.cancel();
-    _favFeedbackTimer?.cancel();
+    _feedbackTimer?.cancel();
     _overlayTimer?.cancel();
+    _playlistNameController.dispose();
     super.dispose();
   }
 
-  void _showSeekFeedback({required bool isFastForward}) {
+  void _showSeekFeedback({required bool isFastForward, Duration? targetPos}) {
     final provider = context.read<PlayerProvider>();
-    final pos = provider.position;
+    final pos = targetPos ?? provider.position;
     final m = pos.inMinutes.remainder(60).toString().padLeft(2, '0');
     final s = pos.inSeconds.remainder(60).toString().padLeft(2, '0');
 
     setState(() {
       _showSeekOverlay = true;
       _seekOverlayIcon = isFastForward ? Icons.fast_forward : Icons.fast_rewind;
-      _seekOverlayText = isFastForward ? '>> +5s  ($m:$s)' : '<< -5s  ($m:$s)';
+      _seekOverlayText = targetPos != null
+          ? '$m:$s'
+          : (isFastForward ? '>> +5s  ($m:$s)' : '<< -5s  ($m:$s)');
     });
 
     _seekOverlayTimer?.cancel();
@@ -284,76 +420,103 @@ class _IpodBodyState extends State<IpodBody> {
     });
   }
 
-  void _showFavoriteFeedback(bool isAdded) {
+  void _showToast(
+    String text, {
+    IconData icon = Icons.check_circle_outline,
+    Color? iconColor,
+  }) {
     setState(() {
-      _showFavFeedback = true;
-      _isAddedFav = isAdded;
+      _showFeedback = true;
+      _feedbackText = text;
+      _feedbackIcon = icon;
+      _feedbackIconColor = iconColor;
     });
-    _favFeedbackTimer?.cancel();
-    _favFeedbackTimer = Timer(const Duration(milliseconds: 1500), () {
+    _feedbackTimer?.cancel();
+    _feedbackTimer = Timer(const Duration(milliseconds: 1500), () {
       if (mounted) {
         setState(() {
-          _showFavFeedback = false;
+          _showFeedback = false;
         });
       }
     });
   }
 
   Song? _getSelectedSong(PlayerProvider provider) {
+    List<Song> list;
     switch (_screen) {
       case MenuScreen.allSongs:
-        if (provider.songs.isEmpty) return null;
-        return provider.songs[_selectedIndex];
+        list = provider.songs;
       case MenuScreen.artistSongs:
-        final songs = provider.songsByArtist(_selectedArtist ?? '');
-        if (songs.isEmpty) return null;
-        return songs[_selectedIndex];
+        list = provider.songsByArtist(_selectedArtist ?? '');
       case MenuScreen.albumSongs:
-        final songs = provider.songsByAlbum(_selectedAlbum ?? '');
-        if (songs.isEmpty) return null;
-        return songs[_selectedIndex];
+        list = provider.songsByAlbum(_selectedAlbum ?? '');
+      case MenuScreen.genreSongs:
+        list = provider.songsByGenre(_selectedGenre ?? '');
+      case MenuScreen.folderSongs:
+        list = provider.songsByFolder(_selectedFolder ?? '');
+      case MenuScreen.queue:
+        list = provider.currentQueue;
       case MenuScreen.favorites:
-        final songs = provider.favoriteSongs;
-        if (songs.isEmpty) return null;
-        return songs[_selectedIndex];
-      case MenuScreen.playlistSongs: {
-        if (_selectedPlaylist == null) return null;
-        final songs = provider.getPlaylistSongs(_selectedPlaylist!);
-        if (songs.isEmpty) return null;
-        return songs[_selectedIndex];
-      }
+        list = provider.favoriteSongs;
+      case MenuScreen.playlistSongs:
+        list = _selectedPlaylist != null
+            ? provider.getPlaylistSongs(_selectedPlaylist!)
+            : const <Song>[];
+      case MenuScreen.nowPlaying:
+        return provider.currentSong;
       default:
         return null;
     }
+    if (_selectedIndex < 0 || _selectedIndex >= list.length) return null;
+    return list[_selectedIndex];
   }
 
   void _onCenterLongPress() {
     final provider = context.read<PlayerProvider>();
 
-    HapticFeedback.mediumImpact();
+    ClickService().playMediumImpact();
 
-    // Long-press on playlist → confirm delete
+    // Long-press on playlist → rename / delete actions
     if (_screen == MenuScreen.playlists) {
       final names = provider.playlistNames;
-      if (names.isEmpty || _selectedIndex >= names.length) return;
+      final playlistIdx = _selectedIndex - 1;
+      if (playlistIdx < 0 || playlistIdx >= names.length) return;
       setState(() {
-        _overlay = _OverlayType.confirmDeletePlaylist;
-        _playlistToDelete = names[_selectedIndex];
-        _overlayPlaylistIndex = 0; // Default to 'Cancelar'
+        _overlay = _OverlayType.playlistActions;
+        _playlistToEdit = names[playlistIdx];
+        _overlayPlaylistIndex = 0;
       });
       return;
     }
 
-    // Long-press on playlist song → confirm remove
+    // Long-press on playlist song → reorder / play next / remove
     if (_screen == MenuScreen.playlistSongs) {
       final songs = _selectedPlaylist != null
           ? provider.getPlaylistSongs(_selectedPlaylist!)
           : <Song>[];
       if (songs.isEmpty || _selectedIndex >= songs.length) return;
+      final song = songs[_selectedIndex];
       setState(() {
-        _overlay = _OverlayType.confirmRemovePlaylistSong;
-        _songToRemove = songs[_selectedIndex];
-        _overlayPlaylistIndex = 0; // Default to 'Cancelar'
+        _overlay = _OverlayType.playlistSongActions;
+        _overlaySong = song;
+        _overlaySongId = song.id;
+        _overlayItemIndex = _selectedIndex;
+        _overlayPlaylistIndex = 0;
+      });
+      return;
+    }
+
+    // Long-press on queue song → reorder / remove from queue
+    if (_screen == MenuScreen.queue) {
+      final queue = provider.currentQueue;
+      if (queue.isEmpty || _selectedIndex >= queue.length) return;
+      final song = queue[_selectedIndex];
+      setState(() {
+        _overlay = _OverlayType.queueSongActions;
+        _overlaySong = song;
+        _overlaySongId = song.id;
+        _overlayItemIndex = _selectedIndex;
+        _overlayPlaylistIndex = 0;
       });
       return;
     }
@@ -364,6 +527,7 @@ class _IpodBodyState extends State<IpodBody> {
     // Show song actions overlay
     setState(() {
       _overlay = _OverlayType.songActions;
+      _overlaySong = song;
       _overlaySongId = song.id;
       _overlayPlaylistIndex = 0;
     });
@@ -381,7 +545,21 @@ class _IpodBodyState extends State<IpodBody> {
       return;
     }
 
-    if (_screen == MenuScreen.nowPlaying && !_showConfirmReset) {
+    if (_screen == MenuScreen.nowPlaying) {
+      if (_isScrubbing) {
+        final duration = provider.duration;
+        if (duration > Duration.zero) {
+          final stepSeconds = (delta * 3).round();
+          var target = provider.position + Duration(seconds: stepSeconds);
+          if (target < Duration.zero) target = Duration.zero;
+          if (target > duration) target = duration;
+          provider.seekTo(target);
+          _showSeekFeedback(isFastForward: delta >= 0, targetPos: target);
+          _scheduleScrubModeExit();
+        }
+        return;
+      }
+
       final newVolume = (provider.volume + (delta * 0.05)).clamp(0.0, 1.0);
       provider.setVolume(newVolume);
 
@@ -422,20 +600,56 @@ class _IpodBodyState extends State<IpodBody> {
       _confirmCreatePlaylist(provider);
       return;
     }
+    if (_overlay == _OverlayType.playlistActions) {
+      _selectPlaylistAction(_overlayPlaylistIndex, provider);
+      return;
+    }
+    if (_overlay == _OverlayType.renamePlaylist) {
+      _confirmRenamePlaylist(provider);
+      return;
+    }
+    if (_overlay == _OverlayType.playlistSongActions) {
+      _selectPlaylistSongAction(_overlayPlaylistIndex, provider);
+      return;
+    }
+    if (_overlay == _OverlayType.queueSongActions) {
+      _selectQueueSongAction(_overlayPlaylistIndex, provider);
+      return;
+    }
     if (_overlay == _OverlayType.confirmDeletePlaylist) {
       if (_overlayPlaylistIndex == 1 && _playlistToDelete != null) {
         provider.deletePlaylist(_playlistToDelete!);
-        setState(() {});
+        final remaining = provider.playlistNames.length;
+        setState(() {
+          _selectedIndex = _selectedIndex.clamp(0, remaining);
+        });
       }
       _dismissOverlay();
       return;
     }
     if (_overlay == _OverlayType.confirmRemovePlaylistSong) {
-      if (_overlayPlaylistIndex == 1 && _songToRemove != null && _selectedPlaylist != null) {
+      if (_overlayPlaylistIndex == 1 &&
+          _songToRemove != null &&
+          _selectedPlaylist != null) {
         provider.removeSongFromPlaylist(_selectedPlaylist!, _songToRemove!.id);
-        setState(() {});
+        final remaining = provider.getPlaylistSongs(_selectedPlaylist!).length;
+        setState(() {
+          _selectedIndex = remaining == 0
+              ? 0
+              : _selectedIndex.clamp(0, remaining - 1);
+        });
       }
       _dismissOverlay();
+      return;
+    }
+    if (_overlay == _OverlayType.confirmReset) {
+      if (_overlayPlaylistIndex == 1) {
+        provider.resetSettings();
+        _dismissOverlay();
+        _navigateBack();
+      } else {
+        _dismissOverlay();
+      }
       return;
     }
 
@@ -459,11 +673,47 @@ class _IpodBodyState extends State<IpodBody> {
         _navigateTo(MenuScreen.albumSongs);
       case MenuScreen.albumSongs:
         _playSelectedSong(provider.songsByAlbum(_selectedAlbum!), provider);
+      case MenuScreen.genres:
+        if (provider.genres.isEmpty) break;
+        _selectedGenre = provider.genres[_selectedIndex];
+        _navigateTo(MenuScreen.genreSongs);
+      case MenuScreen.genreSongs:
+        _playSelectedSong(provider.songsByGenre(_selectedGenre ?? ''), provider);
+      case MenuScreen.folders:
+        if (provider.folderPaths.isEmpty) break;
+        _selectedFolder = provider.folderPaths[_selectedIndex];
+        _navigateTo(MenuScreen.folderSongs);
+      case MenuScreen.folderSongs:
+        _playSelectedSong(
+          provider.songsByFolder(_selectedFolder ?? ''),
+          provider,
+        );
+      case MenuScreen.queue:
+        if (provider.currentQueue.isEmpty ||
+            _selectedIndex < 0 ||
+            _selectedIndex >= provider.currentQueue.length) {
+          break;
+        }
+        provider.playQueueItem(_selectedIndex);
+        _navigateTo(MenuScreen.nowPlaying);
       case MenuScreen.favorites:
         _playSelectedSong(provider.favoriteSongs, provider);
       case MenuScreen.playlists:
-        if (provider.playlistNames.isEmpty) break;
-        _selectedPlaylist = provider.playlistNames[_selectedIndex];
+        if (_selectedIndex == 0) {
+          _overlayTimer?.cancel();
+          _playlistNameController.clear();
+          setState(() {
+            _overlay = _OverlayType.createPlaylist;
+            _overlaySongId = 0;
+            _overlaySong = null;
+            _createPlaylistName = '';
+          });
+          break;
+        }
+        final names = provider.playlistNames;
+        final playlistIdx = _selectedIndex - 1;
+        if (playlistIdx < 0 || playlistIdx >= names.length) break;
+        _selectedPlaylist = names[playlistIdx];
         _navigateTo(MenuScreen.playlistSongs);
       case MenuScreen.playlistSongs: {
         if (_selectedPlaylist == null) break;
@@ -475,15 +725,27 @@ class _IpodBodyState extends State<IpodBody> {
         _selectSettingsMenuItem(_selectedIndex, provider);
       case MenuScreen.settingsOptions:
         _selectSettingsOption(_selectedIndex, provider);
-      case MenuScreen.about:
       case MenuScreen.search:
+        _searchKey.currentState?.selectCurrent();
+      case MenuScreen.about:
+        break;
       case MenuScreen.nowPlaying:
+        if (provider.currentSong != null) {
+          setState(() => _isScrubbing = !_isScrubbing);
+          if (_isScrubbing) {
+            _scheduleScrubModeExit();
+          } else {
+            _scrubModeTimer?.cancel();
+          }
+        }
         break;
     }
   }
 
   void _playSelectedSong(List<Song> songs, PlayerProvider provider) {
-    if (songs.isEmpty) return;
+    if (songs.isEmpty || _selectedIndex < 0 || _selectedIndex >= songs.length) {
+      return;
+    }
     provider.playSong(_selectedIndex, queue: songs);
     _navigateTo(MenuScreen.nowPlaying);
   }
@@ -493,14 +755,17 @@ class _IpodBodyState extends State<IpodBody> {
       case 0:
         _navigateTo(MenuScreen.music);
       case 1:
+        _searchResultsCount = 0;
         _navigateTo(MenuScreen.search);
       case 2:
         if (provider.currentSong != null) {
           _navigateTo(MenuScreen.nowPlaying);
         }
       case 3:
-        _navigateTo(MenuScreen.settings);
+        _navigateTo(MenuScreen.queue);
       case 4:
+        _navigateTo(MenuScreen.settings);
+      case 5:
         provider.shutdown();
     }
   }
@@ -514,8 +779,12 @@ class _IpodBodyState extends State<IpodBody> {
       case 2:
         _navigateTo(MenuScreen.albums);
       case 3:
-        _navigateTo(MenuScreen.favorites);
+        _navigateTo(MenuScreen.genres);
       case 4:
+        _navigateTo(MenuScreen.folders);
+      case 5:
+        _navigateTo(MenuScreen.favorites);
+      case 6:
         _navigateTo(MenuScreen.playlists);
     }
   }
@@ -527,20 +796,39 @@ class _IpodBodyState extends State<IpodBody> {
       case 0: // Sleep Timer
         _settingsCategory = 'sleepTimer';
         _navigateTo(MenuScreen.settingsOptions);
-      case 1: // Sorting
+      case 1: // Equalizer
+        _settingsCategory = 'equalizer';
+        _navigateTo(MenuScreen.settingsOptions);
+      case 2: // Sorting
         _settingsCategory = 'sorting';
         _navigateTo(MenuScreen.settingsOptions);
-      case 2: // Theme
+      case 3: // Theme
         _settingsCategory = 'ipodTheme';
         _navigateTo(MenuScreen.settingsOptions);
-      case 3: // Rescan Library
+      case 4: // Click Sound toggle
+        final next = !provider.clickSoundEnabled;
+        provider.setClickSoundEnabled(next);
+        _showToast(
+          next ? 'Som de clique: Ligado' : 'Som de clique: Desligado',
+          icon: next ? Icons.volume_up : Icons.volume_off,
+        );
+      case 5: // Haptic Vibration toggle
+        final next = !provider.hapticEnabled;
+        provider.setHapticEnabled(next);
+        _showToast(
+          next ? 'Vibração: Ligada' : 'Vibração: Desligada',
+          icon: Icons.vibration,
+        );
+      case 6: // Rescan Library
         provider.rescanLibrary();
         _navigateBack();
-      case 4: // About
+      case 7: // About
         _navigateTo(MenuScreen.about);
-      case 5: // Reset Settings
-        _showConfirmReset = true;
-        setState(() {});
+      case 8: // Reset Settings
+        setState(() {
+          _overlay = _OverlayType.confirmReset;
+          _overlayPlaylistIndex = 0; // Default to 'Cancelar'
+        });
     }
   }
 
@@ -548,6 +836,8 @@ class _IpodBodyState extends State<IpodBody> {
     switch (_settingsCategory) {
       case 'sleepTimer':
         provider.setSleepTimer(SleepTimerDuration.values[index]);
+      case 'equalizer':
+        provider.setEqualizerPreset(EqualizerPreset.values[index]);
       case 'sorting':
         provider.setSortField(SongSortField.values[index]);
       case 'ipodTheme':
@@ -561,29 +851,43 @@ class _IpodBodyState extends State<IpodBody> {
     setState(() {
       _overlay = _OverlayType.none;
       _createPlaylistName = '';
+      _playlistNameController.clear();
+      _playlistToEdit = null;
       _playlistToDelete = null;
       _songToRemove = null;
+      _overlaySong = null;
     });
   }
 
   void _onMenu() {
     if (_overlay != _OverlayType.none) {
       // Go back one overlay level
-      if (_overlay == _OverlayType.playlistPicker ||
-          _overlay == _OverlayType.createPlaylist) {
-        setState(() => _overlay = _OverlayType.songActions);
-        // Restart the 10-second timer when returning to main actions list
+      if (_overlay == _OverlayType.playlistPicker) {
+        setState(() {
+          _overlay = _OverlayType.songActions;
+          _overlayPlaylistIndex = 0;
+        });
         _overlayTimer?.cancel();
         _overlayTimer = Timer(const Duration(seconds: 10), () {
           if (mounted) setState(() => _overlay = _OverlayType.none);
         });
         return;
       }
+      if (_overlay == _OverlayType.createPlaylist && _overlaySongId != 0) {
+        setState(() {
+          _overlay = _OverlayType.playlistPicker;
+          _overlayPlaylistIndex = 0;
+        });
+        return;
+      }
+      if (_overlay == _OverlayType.renamePlaylist) {
+        setState(() {
+          _overlay = _OverlayType.playlistActions;
+          _overlayPlaylistIndex = 0;
+        });
+        return;
+      }
       _dismissOverlay();
-      return;
-    }
-    if (_showConfirmReset) {
-      setState(() => _showConfirmReset = false);
       return;
     }
     if (_history.isNotEmpty) {
@@ -591,18 +895,55 @@ class _IpodBodyState extends State<IpodBody> {
     }
   }
 
-  // ─── Song Actions ───
+  // ─── Song, Playlist & Queue Actions ───
 
-  static const _songActions = ['Favoritar', 'Adicionar à Playlist...'];
+  List<String> _songActionLabels(PlayerProvider provider) => [
+        provider.isFavorite(_overlaySongId) ? 'Desfavoritar' : 'Favoritar',
+        'Tocar a Seguir',
+        'Adicionar à Fila',
+        'Adicionar à Playlist...',
+      ];
+
+  static const _playlistActions = ['Renomear', 'Excluir'];
+
+  static const _playlistSongActions = [
+    'Mover para Cima',
+    'Mover para Baixo',
+    'Tocar a Seguir',
+    'Remover da Playlist',
+  ];
+
+  static const _queueSongActions = [
+    'Mover para Cima',
+    'Mover para Baixo',
+    'Remover da Fila',
+  ];
 
   void _selectSongAction(int index, PlayerProvider provider) {
     switch (index) {
-      case 0: // Favoritar
+      case 0: // Favoritar / Desfavoritar
         provider.toggleFavorite(_overlaySongId);
-        _showFavoriteFeedback(provider.isFavorite(_overlaySongId));
+        final isFav = provider.isFavorite(_overlaySongId);
+        _showToast(
+          isFav ? 'Adicionado aos Favoritos' : 'Removido dos Favoritos',
+          icon: isFav ? Icons.favorite : Icons.favorite_border,
+          iconColor: Colors.redAccent,
+        );
         _dismissOverlay();
-      case 1: // Adicionar à Playlist
-        _overlayTimer?.cancel(); // Cancel timer so it doesn't close while choosing playlist
+      case 1: // Tocar a Seguir
+        if (_overlaySong != null) {
+          provider.playNext(_overlaySong!);
+          _showToast('Tocará a seguir', icon: Icons.queue_play_next);
+        }
+        _dismissOverlay();
+      case 2: // Adicionar à Fila
+        if (_overlaySong != null) {
+          provider.addToQueue(_overlaySong!);
+          _showToast('Adicionado à fila', icon: Icons.playlist_add);
+        }
+        _dismissOverlay();
+      case 3: // Adicionar à Playlist
+        _overlayTimer?.cancel();
         setState(() {
           _overlay = _OverlayType.playlistPicker;
           _overlayPlaylistIndex = 0;
@@ -614,10 +955,12 @@ class _IpodBodyState extends State<IpodBody> {
     final names = provider.playlistNames;
     if (index < names.length) {
       provider.addSongToPlaylist(names[index], _overlaySongId);
+      _showToast('Adicionado à "${names[index]}"', icon: Icons.playlist_add_check);
       _dismissOverlay();
     } else {
       // "Criar Nova..." option
-      _overlayTimer?.cancel(); // Cancel timer so it doesn't close while typing playlist name
+      _overlayTimer?.cancel();
+      _playlistNameController.clear();
       setState(() {
         _overlay = _OverlayType.createPlaylist;
         _createPlaylistName = '';
@@ -626,10 +969,131 @@ class _IpodBodyState extends State<IpodBody> {
   }
 
   void _confirmCreatePlaylist(PlayerProvider provider) {
-    if (_createPlaylistName.trim().isEmpty) return;
-    provider.createPlaylist(_createPlaylistName.trim());
-    provider.addSongToPlaylist(_createPlaylistName.trim(), _overlaySongId);
+    final name = _createPlaylistName.trim();
+    if (name.isEmpty) return;
+    if (provider.playlistNames.contains(name)) {
+      _showToast('Playlist já existe', icon: Icons.info_outline);
+      return;
+    }
+    provider.createPlaylist(name);
+    if (_overlaySongId != 0) {
+      provider.addSongToPlaylist(name, _overlaySongId);
+    }
+    _showToast(
+      _overlaySongId != 0 ? 'Adicionado à "$name"' : 'Playlist "$name" criada',
+      icon: Icons.playlist_add_check,
+    );
     _dismissOverlay();
+  }
+
+  void _selectPlaylistAction(int index, PlayerProvider provider) {
+    switch (index) {
+      case 0: // Renomear
+        _overlayTimer?.cancel();
+        final currentName = _playlistToEdit ?? '';
+        _playlistNameController.text = currentName;
+        setState(() {
+          _createPlaylistName = currentName;
+          _overlay = _OverlayType.renamePlaylist;
+        });
+      case 1: // Excluir
+        setState(() {
+          _playlistToDelete = _playlistToEdit;
+          _overlay = _OverlayType.confirmDeletePlaylist;
+          _overlayPlaylistIndex = 0;
+        });
+    }
+  }
+
+  void _confirmRenamePlaylist(PlayerProvider provider) {
+    final newName = _createPlaylistName.trim();
+    final oldName = _playlistToEdit;
+    if (oldName == null || newName.isEmpty) return;
+    if (newName != oldName && provider.playlistNames.contains(newName)) {
+      _showToast('Playlist já existe', icon: Icons.info_outline);
+      return;
+    }
+    provider.renamePlaylist(oldName, newName);
+    if (_selectedPlaylist == oldName) {
+      _selectedPlaylist = newName;
+    }
+    _showToast('Playlist renomeada', icon: Icons.edit);
+    _dismissOverlay();
+  }
+
+  void _selectPlaylistSongAction(int index, PlayerProvider provider) {
+    final playlist = _selectedPlaylist;
+    if (playlist == null) {
+      _dismissOverlay();
+      return;
+    }
+    switch (index) {
+      case 0: // Mover para Cima
+        if (_overlayItemIndex > 0) {
+          provider.moveSongInPlaylist(
+            playlist,
+            _overlayItemIndex,
+            _overlayItemIndex - 1,
+          );
+          setState(() => _selectedIndex = _overlayItemIndex - 1);
+          _showToast('Movida para cima', icon: Icons.arrow_upward);
+        }
+        _dismissOverlay();
+      case 1: // Mover para Baixo
+        final count = provider.getPlaylistSongs(playlist).length;
+        if (_overlayItemIndex < count - 1) {
+          provider.moveSongInPlaylist(
+            playlist,
+            _overlayItemIndex,
+            _overlayItemIndex + 1,
+          );
+          setState(() => _selectedIndex = _overlayItemIndex + 1);
+          _showToast('Movida para baixo', icon: Icons.arrow_downward);
+        }
+        _dismissOverlay();
+      case 2: // Tocar a Seguir
+        if (_overlaySong != null) {
+          provider.playNext(_overlaySong!);
+          _showToast('Tocará a seguir', icon: Icons.queue_play_next);
+        }
+        _dismissOverlay();
+      case 3: // Remover da Playlist
+        setState(() {
+          _songToRemove = _overlaySong;
+          _overlay = _OverlayType.confirmRemovePlaylistSong;
+          _overlayPlaylistIndex = 0;
+        });
+    }
+  }
+
+  void _selectQueueSongAction(int index, PlayerProvider provider) {
+    switch (index) {
+      case 0: // Mover para Cima
+        if (_overlayItemIndex > 0) {
+          provider.moveQueueItem(_overlayItemIndex, _overlayItemIndex - 1);
+          setState(() => _selectedIndex = _overlayItemIndex - 1);
+          _showToast('Movida para cima', icon: Icons.arrow_upward);
+        }
+        _dismissOverlay();
+      case 1: // Mover para Baixo
+        final count = provider.currentQueue.length;
+        if (_overlayItemIndex < count - 1) {
+          provider.moveQueueItem(_overlayItemIndex, _overlayItemIndex + 1);
+          setState(() => _selectedIndex = _overlayItemIndex + 1);
+          _showToast('Movida para baixo', icon: Icons.arrow_downward);
+        }
+        _dismissOverlay();
+      case 2: // Remover da Fila
+        provider.removeFromQueue(_overlayItemIndex);
+        final remaining = provider.currentQueue.length;
+        setState(() {
+          _selectedIndex = remaining == 0
+              ? 0
+              : _selectedIndex.clamp(0, remaining - 1);
+        });
+        _showToast('Removida da fila', icon: Icons.remove_circle_outline);
+        _dismissOverlay();
+    }
   }
 
   void _scrollOverlay(double delta) {
@@ -637,15 +1101,22 @@ class _IpodBodyState extends State<IpodBody> {
     int max;
     switch (_overlay) {
       case _OverlayType.songActions:
-        max = _songActions.length - 1;
+        max = _songActionLabels(provider).length - 1;
       case _OverlayType.playlistPicker:
         max = provider.playlistNames.length; // +1 for "Criar Nova"
+      case _OverlayType.playlistActions:
+        max = _playlistActions.length - 1;
+      case _OverlayType.playlistSongActions:
+        max = _playlistSongActions.length - 1;
+      case _OverlayType.queueSongActions:
+        max = _queueSongActions.length - 1;
       case _OverlayType.confirmDeletePlaylist:
       case _OverlayType.confirmRemovePlaylistSong:
+      case _OverlayType.confirmReset:
         max = 1;
       case _OverlayType.createPlaylist:
-        return;
-      default:
+      case _OverlayType.renamePlaylist:
+      case _OverlayType.none:
         return;
     }
     setState(() {
@@ -658,6 +1129,8 @@ class _IpodBodyState extends State<IpodBody> {
     switch (_settingsCategory) {
       case 'sleepTimer':
         return SleepTimerDuration.values.indexOf(provider.sleepTimer);
+      case 'equalizer':
+        return EqualizerPreset.values.indexOf(provider.equalizerPreset);
       case 'sorting':
         return SongSortField.values.indexOf(provider.sortField);
       case 'ipodTheme':
@@ -704,7 +1177,10 @@ class _IpodBodyState extends State<IpodBody> {
             setState(() => _selectedIndex = i);
             _onCenterPress();
           },
-          isPlaying: (i) => provider.currentIndex == i && provider.isPlaying,
+          isPlaying: (i) =>
+              i < provider.songs.length &&
+              provider.currentSong?.id == provider.songs[i].id &&
+              provider.isPlaying,
         );
 
       case MenuScreen.artists:
@@ -766,10 +1242,16 @@ class _IpodBodyState extends State<IpodBody> {
         return MenuList(
           key: const ValueKey('playlists'),
           title: 'Playlists',
-          items: names.isEmpty ? ['Nenhuma playlist'] : names,
+          items: ['+ Nova Playlist', ...names],
+          subtitles: [
+            '',
+            ...names.map((n) {
+              final count = provider.getPlaylistSongs(n).length;
+              return count == 1 ? '1 música' : '$count músicas';
+            }),
+          ],
           selectedIndex: _selectedIndex,
           onSelect: (i) {
-            if (names.isEmpty) return;
             setState(() => _selectedIndex = i);
             _onCenterPress();
           },
@@ -833,9 +1315,121 @@ class _IpodBodyState extends State<IpodBody> {
               provider.isPlaying,
         );
 
+      case MenuScreen.genres: {
+        final genres = provider.genres;
+        return MenuList(
+          key: const ValueKey('genres'),
+          title: 'Gêneros',
+          items: genres.isEmpty ? ['Nenhum gênero'] : genres,
+          subtitles: genres.isEmpty
+              ? null
+              : genres.map((g) {
+                  final count = provider.songsByGenre(g).length;
+                  return count == 1 ? '1 música' : '$count músicas';
+                }).toList(),
+          selectedIndex: _selectedIndex,
+          onSelect: (i) {
+            if (genres.isEmpty) return;
+            setState(() => _selectedIndex = i);
+            _onCenterPress();
+          },
+        );
+      }
+
+      case MenuScreen.genreSongs: {
+        final songs = provider.songsByGenre(_selectedGenre ?? '');
+        return MenuList(
+          key: ValueKey('genreSongs_$_selectedGenre'),
+          title: _selectedGenre ?? 'Gênero',
+          items: songs.map((s) => s.title).toList(),
+          subtitles: songs.map((s) => s.artist).toList(),
+          selectedIndex: _selectedIndex,
+          onSelect: (i) {
+            setState(() => _selectedIndex = i);
+            _onCenterPress();
+          },
+          isPlaying: (i) =>
+              i < songs.length &&
+              provider.currentSong?.id == songs[i].id &&
+              provider.isPlaying,
+        );
+      }
+
+      case MenuScreen.folders: {
+        final folders = provider.folderPaths;
+        return MenuList(
+          key: const ValueKey('folders'),
+          title: 'Pastas',
+          items: folders.isEmpty
+              ? ['Nenhuma pasta']
+              : folders.map(provider.folderDisplayName).toList(),
+          subtitles: folders.isEmpty
+              ? null
+              : folders.map((f) {
+                  final count = provider.songsByFolder(f).length;
+                  return count == 1 ? '1 música' : '$count músicas';
+                }).toList(),
+          selectedIndex: _selectedIndex,
+          onSelect: (i) {
+            if (folders.isEmpty) return;
+            setState(() => _selectedIndex = i);
+            _onCenterPress();
+          },
+        );
+      }
+
+      case MenuScreen.folderSongs: {
+        final songs = provider.songsByFolder(_selectedFolder ?? '');
+        return MenuList(
+          key: ValueKey('folderSongs_$_selectedFolder'),
+          title: _selectedFolder != null
+              ? provider.folderDisplayName(_selectedFolder!)
+              : 'Pasta',
+          items: songs.map((s) => s.title).toList(),
+          subtitles: songs.map((s) => s.artist).toList(),
+          selectedIndex: _selectedIndex,
+          onSelect: (i) {
+            setState(() => _selectedIndex = i);
+            _onCenterPress();
+          },
+          isPlaying: (i) =>
+              i < songs.length &&
+              provider.currentSong?.id == songs[i].id &&
+              provider.isPlaying,
+        );
+      }
+
+      case MenuScreen.queue: {
+        final queue = provider.currentQueue;
+        return MenuList(
+          key: const ValueKey('queue'),
+          title: 'Fila (A Seguir)',
+          items: queue.isEmpty
+              ? ['Fila vazia']
+              : queue.map((s) => s.title).toList(),
+          subtitles: queue.isEmpty
+              ? null
+              : queue.map((s) => s.artist).toList(),
+          selectedIndex: _selectedIndex,
+          onSelect: (i) {
+            if (queue.isEmpty) return;
+            setState(() => _selectedIndex = i);
+            _onCenterPress();
+          },
+          isPlaying: (i) =>
+              queue.isNotEmpty &&
+              i == provider.currentIndex &&
+              provider.isPlaying,
+        );
+      }
+
       case MenuScreen.search:
         return SearchScreen(
-          key: const ValueKey('search'),
+          key: _searchKey,
+          selectedIndex: _selectedIndex,
+          onResultsCountChanged: (count) =>
+              setState(() => _searchResultsCount = count),
+          onSelectedIndexChanged: (i) => setState(() => _selectedIndex = i),
           onSongSelected: (globalIndex) {
             provider.playSong(globalIndex);
             _navigateTo(MenuScreen.nowPlaying);
@@ -843,7 +1437,10 @@ class _IpodBodyState extends State<IpodBody> {
         );
 
       case MenuScreen.nowPlaying:
-        return const NowPlayingScreen(key: ValueKey('nowPlaying'));
+        return NowPlayingScreen(
+          key: const ValueKey('nowPlaying'),
+          isScrubbing: _isScrubbing,
+        );
 
       case MenuScreen.settings:
         return _buildSettingsMenu();
@@ -852,7 +1449,8 @@ class _IpodBodyState extends State<IpodBody> {
         return _buildSettingsOptions(provider);
 
       case MenuScreen.about:
-        return _buildAboutScreen();
+        return _buildAboutScreen(
+            ipodThemes[provider.ipodTheme] ?? ipodThemes['classic']!);
     }
   }
 
@@ -871,13 +1469,21 @@ class _IpodBodyState extends State<IpodBody> {
       items[0] = 'Temporizador ($mins min)';
     }
 
+    // Show current equalizer preset
+    final eqIdx = EqualizerPreset.values.indexOf(provider.equalizerPreset);
+    items[1] = 'Equalizador (${equalizerPresetLabels[eqIdx >= 0 ? eqIdx : 0]})';
+
     // Show current sort
-    items[1] = 'Ordenar (${sortFieldLabels[SongSortField.values.indexOf(provider.sortField)]})';
+    items[2] = 'Ordenar (${sortFieldLabels[SongSortField.values.indexOf(provider.sortField)]})';
 
     // Show current theme
     final themeLabels = _settingsOptions['ipodTheme']!;
     final themeIdx = _themeKeys.indexOf(provider.ipodTheme);
-    items[2] = 'Tema do iPod (${themeLabels[themeIdx >= 0 ? themeIdx : 0]})';
+    items[3] = 'Tema do iPod (${themeLabels[themeIdx >= 0 ? themeIdx : 0]})';
+
+    // Show click sound & vibration toggles
+    items[4] = 'Som de Clique (${provider.clickSoundEnabled ? 'Ligado' : 'Desligado'})';
+    items[5] = 'Vibração (${provider.hapticEnabled ? 'Ligada' : 'Desligada'})';
 
     return MenuList(
       key: const ValueKey('settings'),
@@ -894,6 +1500,7 @@ class _IpodBodyState extends State<IpodBody> {
   Widget _buildSettingsOptions(PlayerProvider provider) {
     const categoryTitles = {
       'sleepTimer': 'Temporizador',
+      'equalizer': 'Equalizador',
       'sorting': 'Ordenar',
       'ipodTheme': 'Tema do iPod',
     };
@@ -915,12 +1522,12 @@ class _IpodBodyState extends State<IpodBody> {
     );
   }
 
-  Widget _buildAboutScreen() {
+  Widget _buildAboutScreen(IpodThemeData theme) {
     return Column(
       children: [
         Container(
           height: 20,
-          color: const Color(0xFF0071C5),
+          color: theme.primary,
           padding: const EdgeInsets.symmetric(horizontal: 8),
           child: const Row(
             children: [
@@ -943,10 +1550,10 @@ class _IpodBodyState extends State<IpodBody> {
               child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  const Text(
+                  Text(
                     'JALPlay',
                     style: TextStyle(
-                      color: Color(0xFF0071C5),
+                      color: theme.primary,
                       fontSize: 20,
                       fontWeight: FontWeight.bold,
                       fontFamily: 'monospace',
@@ -954,30 +1561,30 @@ class _IpodBodyState extends State<IpodBody> {
                     ),
                   ),
                   const SizedBox(height: 4),
-                  const Text(
-                    'v1.0.0',
+                  Text(
+                    'v1.1.0',
                     style: TextStyle(
-                      color: Color(0xFF4A90A4),
+                      color: theme.subtitleColor,
                       fontSize: 10,
                       fontFamily: 'monospace',
                     ),
                   ),
                   const SizedBox(height: 10),
-                  const Text(
+                  Text(
                     'Reprodutor MP3 estilo iPod\npara Android',
                     textAlign: TextAlign.center,
                     style: TextStyle(
-                      color: Color(0xFF87CEEB),
+                      color: theme.accent,
                       fontSize: 9,
                       fontFamily: 'monospace',
                       height: 1.4,
                     ),
                   ),
                   const SizedBox(height: 12),
-                  const Text(
+                  Text(
                     '☕ Pague um café (PIX):',
                     style: TextStyle(
-                      color: Color(0xFF00BFFF),
+                      color: theme.accent,
                       fontSize: 9,
                       fontWeight: FontWeight.bold,
                       fontFamily: 'monospace',
@@ -987,9 +1594,9 @@ class _IpodBodyState extends State<IpodBody> {
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                     decoration: BoxDecoration(
-                      color: const Color(0xFF0F3460),
+                      color: theme.darkAccent,
                       borderRadius: BorderRadius.circular(4),
-                      border: Border.all(color: const Color(0xFF0071C5), width: 0.8),
+                      border: Border.all(color: theme.primary, width: 0.8),
                     ),
                     child: const SelectableText(
                       '7b16efd5-bf9d-438c-b48c-e30419704613',
@@ -1002,10 +1609,10 @@ class _IpodBodyState extends State<IpodBody> {
                     ),
                   ),
                   const SizedBox(height: 12),
-                  const Text(
+                  Text(
                     'Feito com Flutter & just_audio',
                     style: TextStyle(
-                      color: Color(0xFF4A90A4),
+                      color: theme.subtitleColor,
                       fontSize: 8,
                       fontFamily: 'monospace',
                     ),
@@ -1023,6 +1630,7 @@ class _IpodBodyState extends State<IpodBody> {
   Widget build(BuildContext context) {
     return Consumer<PlayerProvider>(
       builder: (context, provider, _) {
+        final theme = ipodThemes[provider.ipodTheme] ?? ipodThemes['classic']!;
         return Center(
           child: AspectRatio(
             aspectRatio: 0.52,
@@ -1032,7 +1640,7 @@ class _IpodBodyState extends State<IpodBody> {
                 gradient: LinearGradient(
                   begin: Alignment.topLeft,
                   end: Alignment.bottomRight,
-                  colors: (ipodThemes[provider.ipodTheme] ?? ipodThemes['classic']!).bodyGradient,
+                  colors: theme.bodyGradient,
                 ),
                 borderRadius: BorderRadius.circular(28),
                 boxShadow: [
@@ -1098,7 +1706,7 @@ class _IpodBodyState extends State<IpodBody> {
                       padding: const EdgeInsets.symmetric(horizontal: 18),
                       child: Container(
                         decoration: BoxDecoration(
-                          color: (ipodThemes[provider.ipodTheme] ?? ipodThemes['classic']!).screenBg,
+                          color: theme.screenBg,
                           borderRadius: BorderRadius.circular(8),
                           border: Border.all(
                             color: const Color(0xFF888888),
@@ -1144,23 +1752,125 @@ class _IpodBodyState extends State<IpodBody> {
                                 ),
                               ),
                               if (_showVolumeOverlay)
-                                _buildVolumeOverlay(provider),
+                                _buildVolumeOverlay(provider, theme),
                               if (_showSeekOverlay)
-                                _buildSeekOverlay(provider),
-                              if (_showFavFeedback)
-                                _buildFavFeedbackOverlay(),
-                              if (_showConfirmReset)
-                                _buildResetConfirmOverlay(provider),
+                                _buildSeekOverlay(provider, theme),
+                              if (_showFeedback)
+                                _buildFeedbackOverlay(theme),
+                              if (_overlay == _OverlayType.confirmReset)
+                                _buildConfirmOverlay(
+                                  theme: theme,
+                                  iconColor: Colors.orangeAccent,
+                                  message:
+                                      'Redefinir todos os ajustes\ne favoritos?',
+                                  confirmLabel: 'Redefinir',
+                                  onCancel: _dismissOverlay,
+                                  onConfirm: () {
+                                    provider.resetSettings();
+                                    _dismissOverlay();
+                                    _navigateBack();
+                                  },
+                                ),
                               if (_overlay == _OverlayType.songActions)
-                                _buildSongActionsOverlay(),
+                                _buildActionListOverlay(
+                                  theme: theme,
+                                  title: 'Ações',
+                                  items: _songActionLabels(provider),
+                                  onSelect: (i) =>
+                                      _selectSongAction(i, provider),
+                                ),
                               if (_overlay == _OverlayType.playlistPicker)
-                                _buildPlaylistPickerOverlay(provider),
+                                _buildPlaylistPickerOverlay(provider, theme),
                               if (_overlay == _OverlayType.createPlaylist)
-                                _buildCreatePlaylistOverlay(provider),
+                                _buildTextInputOverlay(
+                                  theme: theme,
+                                  title: 'Nova Playlist',
+                                  hintText: 'Nome da playlist',
+                                  submitLabel: 'CRIAR',
+                                  onSubmit: () =>
+                                      _confirmCreatePlaylist(provider),
+                                ),
+                              if (_overlay == _OverlayType.playlistActions)
+                                _buildActionListOverlay(
+                                  theme: theme,
+                                  title: _playlistToEdit ?? 'Playlist',
+                                  items: _playlistActions,
+                                  onSelect: (i) =>
+                                      _selectPlaylistAction(i, provider),
+                                ),
+                              if (_overlay == _OverlayType.renamePlaylist)
+                                _buildTextInputOverlay(
+                                  theme: theme,
+                                  title: 'Renomear Playlist',
+                                  hintText: 'Novo nome',
+                                  submitLabel: 'SALVAR',
+                                  onSubmit: () =>
+                                      _confirmRenamePlaylist(provider),
+                                ),
+                              if (_overlay == _OverlayType.playlistSongActions)
+                                _buildActionListOverlay(
+                                  theme: theme,
+                                  title: _overlaySong?.title ?? 'Música',
+                                  items: _playlistSongActions,
+                                  onSelect: (i) =>
+                                      _selectPlaylistSongAction(i, provider),
+                                ),
+                              if (_overlay == _OverlayType.queueSongActions)
+                                _buildActionListOverlay(
+                                  theme: theme,
+                                  title: _overlaySong?.title ?? 'Fila',
+                                  items: _queueSongActions,
+                                  onSelect: (i) =>
+                                      _selectQueueSongAction(i, provider),
+                                ),
                               if (_overlay == _OverlayType.confirmDeletePlaylist)
-                                _buildConfirmDeletePlaylistOverlay(),
-                              if (_overlay == _OverlayType.confirmRemovePlaylistSong)
-                                _buildConfirmRemoveSongOverlay(),
+                                _buildConfirmOverlay(
+                                  theme: theme,
+                                  message:
+                                      'Excluir "${_playlistToDelete ?? ''}"?',
+                                  confirmLabel: 'Excluir',
+                                  onCancel: _dismissOverlay,
+                                  onConfirm: () {
+                                    if (_playlistToDelete != null) {
+                                      provider.deletePlaylist(_playlistToDelete!);
+                                      final remaining =
+                                          provider.playlistNames.length;
+                                      setState(() {
+                                        _selectedIndex =
+                                            _selectedIndex.clamp(0, remaining);
+                                      });
+                                    }
+                                    _dismissOverlay();
+                                  },
+                                ),
+                              if (_overlay ==
+                                  _OverlayType.confirmRemovePlaylistSong)
+                                _buildConfirmOverlay(
+                                  theme: theme,
+                                  message:
+                                      'Remover "${_songToRemove?.title ?? ''}" da playlist?',
+                                  confirmLabel: 'Remover',
+                                  onCancel: _dismissOverlay,
+                                  onConfirm: () {
+                                    if (_songToRemove != null &&
+                                        _selectedPlaylist != null) {
+                                      provider.removeSongFromPlaylist(
+                                        _selectedPlaylist!,
+                                        _songToRemove!.id,
+                                      );
+                                      final remaining = provider
+                                          .getPlaylistSongs(_selectedPlaylist!)
+                                          .length;
+                                      setState(() {
+                                        _selectedIndex = remaining == 0
+                                            ? 0
+                                            : _selectedIndex.clamp(
+                                                0, remaining - 1);
+                                      });
+                                    }
+                                    _dismissOverlay();
+                                  },
+                                ),
                             ],
                           ),
                         ),
@@ -1194,9 +1904,9 @@ class _IpodBodyState extends State<IpodBody> {
                             onCenterPress: _onCenterPress,
                             onCenterLongPress: _onCenterLongPress,
                             onScroll: _onScroll,
-                            wheelGradientColors: (ipodThemes[provider.ipodTheme] ?? ipodThemes['classic']!).wheelGradient,
-                            labelColor: (ipodThemes[provider.ipodTheme] ?? ipodThemes['classic']!).wheelLabelColor,
-                            centerButtonGradientColors: (ipodThemes[provider.ipodTheme] ?? ipodThemes['classic']!).wheelCenterGradient,
+                            wheelGradientColors: theme.wheelGradient,
+                            labelColor: theme.wheelLabelColor,
+                            centerButtonGradientColors: theme.wheelCenterGradient,
                           ),
                         ),
                       ),
@@ -1213,71 +1923,104 @@ class _IpodBodyState extends State<IpodBody> {
     );
   }
 
-  // ─── Playlist Overlays ───
+  // ─── Overlays ───
 
-  Widget _buildSongActionsOverlay() {
-    final items = _songActions;
+  BoxDecoration _overlayDecoration(IpodThemeData theme, {double radius = 8}) {
+    return BoxDecoration(
+      color: theme.screenBg.withValues(alpha: 0.94),
+      borderRadius: BorderRadius.circular(radius),
+      border: Border.all(color: theme.primary, width: 1.5),
+      boxShadow: [
+        BoxShadow(
+          color: Colors.black.withValues(alpha: 0.8),
+          blurRadius: 10,
+          offset: const Offset(0, 4),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildActionListOverlay({
+    required IpodThemeData theme,
+    required String title,
+    required List<String> items,
+    required void Function(int) onSelect,
+  }) {
     return Positioned(
       left: 24,
       right: 24,
       top: 30,
       bottom: 30,
       child: Container(
-        decoration: BoxDecoration(
-          color: const Color(0xEC111122),
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(color: const Color(0xFF0071C5), width: 1.5),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.8),
-              blurRadius: 10,
-              offset: const Offset(0, 4),
-            ),
-          ],
-        ),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            const Text(
-              'Ações',
-              style: TextStyle(
-                color: Color(0xFF87CEEB),
-                fontSize: 11,
-                fontWeight: FontWeight.bold,
-                fontFamily: 'monospace',
-              ),
-            ),
-            const SizedBox(height: 16),
-            ...List.generate(items.length, (i) {
-              final selected = i == _overlayPlaylistIndex;
-              return Container(
-                padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 16),
-                color: selected
-                    ? const Color(0xFF0071C5).withValues(alpha: 0.3)
-                    : Colors.transparent,
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Text(
-                      items[i],
-                      style: TextStyle(
-                        color: selected ? Colors.white : const Color(0xFF87CEEB),
-                        fontSize: 11,
-                        fontWeight: selected ? FontWeight.bold : FontWeight.normal,
-                        fontFamily: 'monospace',
+        decoration: _overlayDecoration(theme),
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  child: Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: theme.accent,
+                      fontSize: 11,
+                      fontWeight: FontWeight.bold,
+                      fontFamily: 'monospace',
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                ...List.generate(items.length, (i) {
+                  final selected = i == _overlayPlaylistIndex;
+                  return GestureDetector(
+                    onTap: () => onSelect(i),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        vertical: 6,
+                        horizontal: 10,
+                      ),
+                      color: selected
+                          ? theme.primary.withValues(alpha: 0.3)
+                          : Colors.transparent,
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Flexible(
+                            child: Text(
+                              items[i],
+                              textAlign: TextAlign.center,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: selected ? Colors.white : theme.accent,
+                                fontSize: 10,
+                                fontWeight: selected
+                                    ? FontWeight.bold
+                                    : FontWeight.normal,
+                                fontFamily: 'monospace',
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
-                  ],
-                ),
-              );
-            }),
-          ],
+                  );
+                }),
+              ],
+            ),
+          ),
         ),
       ),
     );
   }
 
-  Widget _buildPlaylistPickerOverlay(PlayerProvider provider) {
+  Widget _buildPlaylistPickerOverlay(
+    PlayerProvider provider,
+    IpodThemeData theme,
+  ) {
     final names = provider.playlistNames;
     final items = [...names, 'Criar Nova...'];
     return Positioned(
@@ -1286,27 +2029,17 @@ class _IpodBodyState extends State<IpodBody> {
       top: 30,
       bottom: 30,
       child: Container(
-        decoration: BoxDecoration(
-          color: const Color(0xEC111122),
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(color: const Color(0xFF0071C5), width: 1.5),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.8),
-              blurRadius: 10,
-              offset: const Offset(0, 4),
-            ),
-          ],
-        ),
+        decoration: _overlayDecoration(theme),
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            const Padding(
-              padding: EdgeInsets.only(bottom: 12),
+            Padding(
+              padding: const EdgeInsets.only(top: 8, bottom: 12),
               child: Text(
                 'Adicionar à Playlist',
+                overflow: TextOverflow.ellipsis,
                 style: TextStyle(
-                  color: Color(0xFF87CEEB),
+                  color: theme.accent,
                   fontSize: 11,
                   fontWeight: FontWeight.bold,
                   fontFamily: 'monospace',
@@ -1318,18 +2051,26 @@ class _IpodBodyState extends State<IpodBody> {
                 padding: EdgeInsets.zero,
                 children: List.generate(items.length, (i) {
                   final selected = i == _overlayPlaylistIndex;
-                  return Container(
-                    padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 16),
-                    color: selected
-                        ? const Color(0xFF0071C5).withValues(alpha: 0.3)
-                        : Colors.transparent,
-                    child: Text(
-                      items[i],
-                      style: TextStyle(
-                        color: selected ? Colors.white : const Color(0xFF87CEEB),
-                        fontSize: 10,
-                        fontWeight: selected ? FontWeight.bold : FontWeight.normal,
-                        fontFamily: 'monospace',
+                  return GestureDetector(
+                    onTap: () => _selectPlaylistForSong(i, provider),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        vertical: 5,
+                        horizontal: 12,
+                      ),
+                      color: selected
+                          ? theme.primary.withValues(alpha: 0.3)
+                          : Colors.transparent,
+                      child: Text(
+                        items[i],
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: selected ? Colors.white : theme.accent,
+                          fontSize: 10,
+                          fontWeight:
+                              selected ? FontWeight.bold : FontWeight.normal,
+                          fontFamily: 'monospace',
+                        ),
                       ),
                     ),
                   );
@@ -1342,25 +2083,20 @@ class _IpodBodyState extends State<IpodBody> {
     );
   }
 
-  Widget _buildCreatePlaylistOverlay(PlayerProvider provider) {
+  Widget _buildTextInputOverlay({
+    required IpodThemeData theme,
+    required String title,
+    required String hintText,
+    required String submitLabel,
+    required VoidCallback onSubmit,
+  }) {
     return Positioned(
       left: 24,
       right: 24,
       top: 15,
       bottom: 15,
       child: Container(
-        decoration: BoxDecoration(
-          color: const Color(0xEC111122),
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(color: const Color(0xFF0071C5), width: 1.5),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.8),
-              blurRadius: 10,
-              offset: const Offset(0, 4),
-            ),
-          ],
-        ),
+        decoration: _overlayDecoration(theme),
         child: Center(
           child: SingleChildScrollView(
             padding: const EdgeInsets.symmetric(vertical: 8),
@@ -1368,10 +2104,10 @@ class _IpodBodyState extends State<IpodBody> {
               mainAxisAlignment: MainAxisAlignment.center,
               mainAxisSize: MainAxisSize.min,
               children: [
-                const Text(
-                  'Nova Playlist',
+                Text(
+                  title,
                   style: TextStyle(
-                    color: Color(0xFF87CEEB),
+                    color: theme.accent,
                     fontSize: 11,
                     fontWeight: FontWeight.bold,
                     fontFamily: 'monospace',
@@ -1381,43 +2117,44 @@ class _IpodBodyState extends State<IpodBody> {
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 20),
                   child: TextField(
+                    controller: _playlistNameController,
                     autofocus: true,
                     onChanged: (v) => setState(() => _createPlaylistName = v),
-                    onSubmitted: (_) => _confirmCreatePlaylist(provider),
+                    onSubmitted: (_) => onSubmit(),
                     style: const TextStyle(
                       color: Colors.white,
                       fontSize: 12,
                       fontFamily: 'monospace',
                     ),
-                    cursorColor: const Color(0xFF0071C5),
-                    decoration: const InputDecoration(
-                      hintText: 'Nome da playlist',
+                    cursorColor: theme.primary,
+                    decoration: InputDecoration(
+                      hintText: hintText,
                       hintStyle: TextStyle(
-                        color: Color(0xFF4A90A4),
+                        color: theme.subtitleColor,
                         fontSize: 11,
                         fontFamily: 'monospace',
                       ),
                       enabledBorder: UnderlineInputBorder(
-                        borderSide: BorderSide(color: Color(0xFF0071C5)),
+                        borderSide: BorderSide(color: theme.primary),
                       ),
                       focusedBorder: UnderlineInputBorder(
-                        borderSide: BorderSide(color: Color(0xFF00BFFF)),
+                        borderSide: BorderSide(color: theme.accent),
                       ),
                     ),
                   ),
                 ),
                 const SizedBox(height: 12),
                 GestureDetector(
-                  onTap: () => _confirmCreatePlaylist(provider),
+                  onTap: onSubmit,
                   child: Container(
                     padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 8),
                     decoration: BoxDecoration(
-                      color: const Color(0xFF0071C5),
+                      color: theme.primary,
                       borderRadius: BorderRadius.circular(4),
                     ),
-                    child: const Text(
-                      'CRIAR',
-                      style: TextStyle(
+                    child: Text(
+                      submitLabel,
+                      style: const TextStyle(
                         color: Colors.white,
                         fontSize: 11,
                         fontWeight: FontWeight.bold,
@@ -1434,7 +2171,7 @@ class _IpodBodyState extends State<IpodBody> {
     );
   }
 
-  Widget _buildVolumeOverlay(PlayerProvider provider) {
+  Widget _buildVolumeOverlay(PlayerProvider provider, IpodThemeData theme) {
     final volume = provider.volume;
     IconData iconData = Icons.volume_up;
     if (volume == 0) {
@@ -1447,377 +2184,203 @@ class _IpodBodyState extends State<IpodBody> {
       left: 16,
       right: 16,
       bottom: 24,
-      child: AnimatedOpacity(
-        opacity: _showVolumeOverlay ? 1.0 : 0.0,
-        duration: const Duration(milliseconds: 200),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          decoration: BoxDecoration(
-            color: const Color(0xEC111122),
-            borderRadius: BorderRadius.circular(6),
-            border: Border.all(color: const Color(0xFF0071C5), width: 1.5),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: 0.8),
-                blurRadius: 10,
-                offset: const Offset(0, 4),
-              ),
-            ],
-          ),
-          child: Row(
-            children: [
-              Icon(iconData, color: const Color(0xFF87CEEB), size: 16),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Container(
-                  height: 6,
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF0F3460),
-                    borderRadius: BorderRadius.circular(3),
-                  ),
-                  child: FractionallySizedBox(
-                    alignment: Alignment.centerLeft,
-                    widthFactor: volume,
-                    child: Container(
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF0071C5),
-                        borderRadius: BorderRadius.circular(3),
-                        gradient: const LinearGradient(
-                          colors: [Color(0xFF0071C5), Color(0xFF00BFFF)],
+      child: IgnorePointer(
+        child: AnimatedOpacity(
+          opacity: _showVolumeOverlay ? 1.0 : 0.0,
+          duration: const Duration(milliseconds: 200),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: _overlayDecoration(theme, radius: 6),
+            child: Row(
+              children: [
+                Icon(iconData, color: theme.accent, size: 16),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Container(
+                    height: 6,
+                    decoration: BoxDecoration(
+                      color: theme.darkAccent,
+                      borderRadius: BorderRadius.circular(3),
+                    ),
+                    child: FractionallySizedBox(
+                      alignment: Alignment.centerLeft,
+                      widthFactor: volume,
+                      child: Container(
+                        decoration: BoxDecoration(
+                          color: theme.primary,
+                          borderRadius: BorderRadius.circular(3),
+                          gradient: LinearGradient(
+                            colors: [theme.primary, theme.accent],
+                          ),
                         ),
                       ),
                     ),
                   ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
     );
   }
 
-  Widget _buildSeekOverlay(PlayerProvider provider) {
-    final theme = ipodThemes[provider.ipodTheme] ?? ipodThemes['classic']!;
+  Widget _buildSeekOverlay(PlayerProvider provider, IpodThemeData theme) {
     return Positioned(
       left: 16,
       right: 16,
       bottom: 24,
-      child: AnimatedOpacity(
-        opacity: _showSeekOverlay ? 1.0 : 0.0,
-        duration: const Duration(milliseconds: 200),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          decoration: BoxDecoration(
-            color: const Color(0xEC111122),
-            borderRadius: BorderRadius.circular(6),
-            border: Border.all(color: theme.primary, width: 1.5),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: 0.8),
-                blurRadius: 10,
-                offset: const Offset(0, 4),
-              ),
-            ],
-          ),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(_seekOverlayIcon, color: theme.accent, size: 16),
-              const SizedBox(width: 8),
-              Text(
-                _seekOverlayText,
-                style: TextStyle(
-                  color: theme.accent,
-                  fontSize: 11,
-                  fontWeight: FontWeight.bold,
-                  fontFamily: 'monospace',
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildFavFeedbackOverlay() {
-    return Positioned(
-      left: 32,
-      right: 32,
-      top: 60,
-      child: AnimatedOpacity(
-        opacity: _showFavFeedback ? 1.0 : 0.0,
-        duration: const Duration(milliseconds: 200),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-          decoration: BoxDecoration(
-            color: const Color(0xEC111122),
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: const Color(0xFF0071C5), width: 1.5),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: 0.8),
-                blurRadius: 10,
-                offset: const Offset(0, 4),
-              ),
-            ],
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                _isAddedFav ? Icons.favorite : Icons.favorite_border,
-                color: Colors.redAccent,
-                size: 28,
-              ),
-              const SizedBox(height: 8),
-              Text(
-                _isAddedFav ? 'Adicionado aos Favoritos' : 'Removido dos Favoritos',
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 11,
-                  fontWeight: FontWeight.bold,
-                  fontFamily: 'monospace',
-                ),
-                textAlign: TextAlign.center,
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildResetConfirmOverlay(PlayerProvider provider) {
-    return Positioned(
-      left: 24,
-      right: 24,
-      top: 40,
-      bottom: 40,
-      child: Container(
-        decoration: BoxDecoration(
-          color: const Color(0xEC111122),
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(color: const Color(0xFF0071C5), width: 1.5),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.8),
-              blurRadius: 10,
-              offset: const Offset(0, 4),
-            ),
-          ],
-        ),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            const Icon(Icons.warning_amber, color: Colors.orangeAccent, size: 32),
-            const SizedBox(height: 12),
-            const Text(
-              'Redefinir todos os ajustes\ne favoritos?',
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                color: Colors.white,
-                fontSize: 12,
-                fontWeight: FontWeight.bold,
-                fontFamily: 'monospace',
-                height: 1.5,
-              ),
-            ),
-            const SizedBox(height: 24),
-            GestureDetector(
-              onTap: () {
-                provider.resetSettings();
-                setState(() => _showConfirmReset = false);
-                _navigateBack();
-              },
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 10),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF0071C5),
-                  borderRadius: BorderRadius.circular(4),
-                ),
-                child: const Text(
-                    'SIM',
+      child: IgnorePointer(
+        child: AnimatedOpacity(
+          opacity: _showSeekOverlay ? 1.0 : 0.0,
+          duration: const Duration(milliseconds: 200),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: _overlayDecoration(theme, radius: 6),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(_seekOverlayIcon, color: theme.accent, size: 16),
+                const SizedBox(width: 8),
+                Text(
+                  _seekOverlayText,
                   style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 12,
+                    color: theme.accent,
+                    fontSize: 11,
                     fontWeight: FontWeight.bold,
                     fontFamily: 'monospace',
                   ),
                 ),
-              ),
+              ],
             ),
-            const SizedBox(height: 8),
-            GestureDetector(
-              onTap: () => setState(() => _showConfirmReset = false),
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 10),
-                child: const Text(
-                  'Cancel',
-                  style: TextStyle(
-                    color: Color(0xFF4A90A4),
-                    fontSize: 10,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFeedbackOverlay(IpodThemeData theme) {
+    return Positioned(
+      left: 32,
+      right: 32,
+      top: 60,
+      child: IgnorePointer(
+        child: AnimatedOpacity(
+          opacity: _showFeedback ? 1.0 : 0.0,
+          duration: const Duration(milliseconds: 200),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            decoration: _overlayDecoration(theme),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  _feedbackIcon,
+                  color: _feedbackIconColor ?? theme.accent,
+                  size: 26,
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  _feedbackText,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 11,
+                    fontWeight: FontWeight.bold,
                     fontFamily: 'monospace',
                   ),
+                  textAlign: TextAlign.center,
                 ),
-              ),
+              ],
             ),
-          ],
+          ),
         ),
       ),
     );
   }
 
-  Widget _buildConfirmDeletePlaylistOverlay() {
-    final options = ['Cancelar', 'Excluir'];
+  Widget _buildConfirmOverlay({
+    required IpodThemeData theme,
+    required String message,
+    required String confirmLabel,
+    required VoidCallback onConfirm,
+    required VoidCallback onCancel,
+    Color iconColor = Colors.redAccent,
+  }) {
+    final options = ['Cancelar', confirmLabel];
     return Positioned(
       left: 24,
       right: 24,
       top: 30,
       bottom: 30,
       child: Container(
-        decoration: BoxDecoration(
-          color: const Color(0xEC111122),
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(color: const Color(0xFF0071C5), width: 1.5),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.8),
-              blurRadius: 10,
-              offset: const Offset(0, 4),
-            ),
-          ],
-        ),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            const Icon(
-              Icons.warning_amber_rounded,
-              color: Colors.redAccent,
-              size: 24,
-            ),
-            const SizedBox(height: 8),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: Text(
-                'Excluir "${_playlistToDelete ?? ''}"?',
-                textAlign: TextAlign.center,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 10,
-                  fontWeight: FontWeight.bold,
-                  fontFamily: 'monospace',
+        decoration: _overlayDecoration(theme),
+        child: Center(
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.warning_amber_rounded, color: iconColor, size: 24),
+                const SizedBox(height: 8),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: Text(
+                    message,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 10,
+                      fontWeight: FontWeight.bold,
+                      fontFamily: 'monospace',
+                      height: 1.4,
+                    ),
+                  ),
                 ),
-              ),
-            ),
-            const SizedBox(height: 16),
-            ...List.generate(options.length, (i) {
-              final selected = i == _overlayPlaylistIndex;
-              final isDelete = i == 1;
-              return Container(
-                padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 16),
-                color: selected
-                    ? (isDelete
-                        ? Colors.redAccent.withValues(alpha: 0.2)
-                        : const Color(0xFF0071C5).withValues(alpha: 0.3))
-                    : Colors.transparent,
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Text(
-                      options[i],
-                      style: TextStyle(
-                        color: selected
-                            ? (isDelete ? Colors.redAccent : Colors.white)
-                            : const Color(0xFF87CEEB),
-                        fontSize: 10,
-                        fontWeight: selected ? FontWeight.bold : FontWeight.normal,
-                        fontFamily: 'monospace',
+                const SizedBox(height: 16),
+                ...List.generate(options.length, (i) {
+                  final selected = i == _overlayPlaylistIndex;
+                  final isDestructive = i == 1;
+                  return GestureDetector(
+                    onTap: () => isDestructive ? onConfirm() : onCancel(),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        vertical: 6,
+                        horizontal: 12,
+                      ),
+                      color: selected
+                          ? (isDestructive
+                              ? Colors.redAccent.withValues(alpha: 0.2)
+                              : theme.primary.withValues(alpha: 0.3))
+                          : Colors.transparent,
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Flexible(
+                            child: Text(
+                              options[i],
+                              textAlign: TextAlign.center,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: selected
+                                    ? (isDestructive
+                                        ? Colors.redAccent
+                                        : Colors.white)
+                                    : theme.accent,
+                                fontSize: 10,
+                                fontWeight: selected
+                                    ? FontWeight.bold
+                                    : FontWeight.normal,
+                                fontFamily: 'monospace',
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
-                  ],
-                ),
-              );
-            }),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildConfirmRemoveSongOverlay() {
-    final options = ['Cancelar', 'Remover'];
-    return Positioned(
-      left: 24,
-      right: 24,
-      top: 30,
-      bottom: 30,
-      child: Container(
-        decoration: BoxDecoration(
-          color: const Color(0xEC111122),
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(color: const Color(0xFF0071C5), width: 1.5),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.8),
-              blurRadius: 10,
-              offset: const Offset(0, 4),
+                  );
+                }),
+              ],
             ),
-          ],
-        ),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            const Icon(
-              Icons.warning_amber_rounded,
-              color: Colors.redAccent,
-              size: 24,
-            ),
-            const SizedBox(height: 8),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: Text(
-                'Remover "${_songToRemove?.title ?? ''}" da playlist?',
-                textAlign: TextAlign.center,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 10,
-                  fontWeight: FontWeight.bold,
-                  fontFamily: 'monospace',
-                ),
-              ),
-            ),
-            const SizedBox(height: 16),
-            ...List.generate(options.length, (i) {
-              final selected = i == _overlayPlaylistIndex;
-              final isDelete = i == 1;
-              return Container(
-                padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 16),
-                color: selected
-                    ? (isDelete
-                        ? Colors.redAccent.withValues(alpha: 0.2)
-                        : const Color(0xFF0071C5).withValues(alpha: 0.3))
-                    : Colors.transparent,
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Text(
-                      options[i],
-                      style: TextStyle(
-                        color: selected
-                            ? (isDelete ? Colors.redAccent : Colors.white)
-                            : const Color(0xFF87CEEB),
-                        fontSize: 10,
-                        fontWeight: selected ? FontWeight.bold : FontWeight.normal,
-                        fontFamily: 'monospace',
-                      ),
-                    ),
-                  ],
-                ),
-              );
-            }),
-          ],
+          ),
         ),
       ),
     );

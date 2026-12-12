@@ -1,7 +1,10 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../providers/player_provider.dart';
+import '../providers/update_provider.dart';
 import '../widgets/ipod_body.dart';
+import '../widgets/update_banner.dart';
 
 class IpodScreen extends StatefulWidget {
   const IpodScreen({super.key});
@@ -10,17 +13,33 @@ class IpodScreen extends StatefulWidget {
   State<IpodScreen> createState() => _IpodScreenState();
 }
 
-class _IpodScreenState extends State<IpodScreen> {
+class _IpodScreenState extends State<IpodScreen> with WidgetsBindingObserver {
   bool _initialized = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) => _init());
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted) {
+      context.read<UpdateProvider>().onAppResumed();
+    }
   }
 
   Future<void> _init() async {
     final provider = context.read<PlayerProvider>();
+    final updateProvider = context.read<UpdateProvider>();
+    unawaited(updateProvider.init());
     final granted = await provider.requestPermission();
     if (granted) {
       await provider.loadSongs();
@@ -99,7 +118,14 @@ class _IpodScreenState extends State<IpodScreen> {
             );
           }
 
-          return const SafeArea(child: IpodBody());
+          return const SafeArea(
+            child: Column(
+              children: [
+                UpdateBanner(),
+                Expanded(child: IpodBody()),
+              ],
+            ),
+          );
         },
       ),
     );

@@ -1,14 +1,20 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 import 'package:audio_service/audio_service.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:on_audio_query/on_audio_query.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../models/playlist.dart';
 import '../models/song.dart';
 import '../services/audio_handler.dart';
-import 'package:shared_preferences/shared_preferences.dart';
+import '../services/click_service.dart';
+
+export '../services/audio_handler.dart'
+    show EqualizerPreset, equalizerPresetLabels;
 
 enum PlayerState { stopped, playing, paused }
 
@@ -21,9 +27,18 @@ enum SongSortField { title, artist, album }
 const sleepTimerLabels = ['Desligado', '15 min', '30 min', '60 min'];
 const sortFieldLabels = ['Título', 'Artista', 'Álbum'];
 
+typedef SongLoader = Future<List<Song>> Function(SongSortField sortField);
+typedef ArtworkLoader = Future<Uint8List?> Function(int songId);
+typedef TempDirProvider = Future<Directory> Function();
+
 class PlayerProvider extends ChangeNotifier {
   final JalPlayAudioHandler _handler;
-  final OnAudioQuery _audioQuery = OnAudioQuery();
+  final OnAudioQuery _audioQuery;
+  final SongLoader? _songLoader;
+  final ArtworkLoader? _artworkLoader;
+  final TempDirProvider _tempDirProvider;
+
+  final List<StreamSubscription<dynamic>> _subs = [];
 
   List<Song> _songs = [];
   List<Song> _currentQueue = [];
@@ -37,29 +52,35 @@ class PlayerProvider extends ChangeNotifier {
   bool _hasPermission = false;
   double _volume = 1.0;
   List<int> _favoriteSongIds = [];
+  bool _prefsLoaded = false;
   bool _stateLoaded = false;
+  int _lastSavedSecond = -1;
 
   // Artwork cache
   final Map<int, Uint8List?> _artworkCache = {};
+  final Map<String, Uri> _artFileCache = {};
+  final Map<String, Future<void>> _artSyncInFlight = {};
 
   // Settings
   SleepTimerDuration _sleepTimer = SleepTimerDuration.off;
   Timer? _sleepTimerInstance;
   SongSortField _sortField = SongSortField.title;
   String _ipodTheme = 'classic';
-
-
+  EqualizerPreset _equalizerPreset = EqualizerPreset.off;
+  bool _clickSoundEnabled = true;
+  bool _hapticEnabled = true;
 
   // Playlists
   List<Playlist> _playlists = [];
 
   // Getters
   List<Song> get songs => _songs;
+  List<Song> get currentQueue => List.unmodifiable(_currentQueue);
   int get currentIndex => _currentIndex;
   Song? get currentSong =>
       _currentIndex >= 0 && _currentIndex < _currentQueue.length
-      ? _currentQueue[_currentIndex]
-      : null;
+          ? _currentQueue[_currentIndex]
+          : null;
   PlayerState get playerState => _playerState;
   Duration get position => _position;
   Duration get duration => _duration;
@@ -77,9 +98,33 @@ class PlayerProvider extends ChangeNotifier {
   bool get isSleepTimerActive => _sleepTimerInstance != null;
   SongSortField get sortField => _sortField;
   String get ipodTheme => _ipodTheme;
+  EqualizerPreset get equalizerPreset => _equalizerPreset;
+  bool get clickSoundEnabled => _clickSoundEnabled;
+  bool get hapticEnabled => _hapticEnabled;
 
   void setIpodTheme(String theme) {
     _ipodTheme = theme;
+    notifyListeners();
+    _savePrefs();
+  }
+
+  Future<void> setEqualizerPreset(EqualizerPreset preset) async {
+    _equalizerPreset = preset;
+    await _handler.applyEqualizerPreset(preset);
+    notifyListeners();
+    await _savePrefs();
+  }
+
+  void setClickSoundEnabled(bool enabled) {
+    _clickSoundEnabled = enabled;
+    ClickService().soundEnabled = enabled;
+    notifyListeners();
+    _savePrefs();
+  }
+
+  void setHapticEnabled(bool enabled) {
+    _hapticEnabled = enabled;
+    ClickService().hapticEnabled = enabled;
     notifyListeners();
     _savePrefs();
   }
@@ -90,9 +135,13 @@ class PlayerProvider extends ChangeNotifier {
   bool hasPlaylist(String name) => _playlists.any((p) => p.name == name);
   List<int> getPlaylistSongIds(String name) =>
       _playlists.firstWhere((p) => p.name == name).songIds;
+
   List<Song> getPlaylistSongs(String name) {
-    final ids = getPlaylistSongIds(name).toSet();
-    return _songs.where((s) => ids.contains(s.id)).toList();
+    final ids = getPlaylistSongIds(name);
+    final byId = {for (final s in _songs) s.id: s};
+    return [
+      for (final id in ids) ?byId[id],
+    ];
   }
 
   bool isSongInPlaylist(String name, int songId) =>
@@ -106,12 +155,21 @@ class PlayerProvider extends ChangeNotifier {
     );
   }
 
-  PlayerProvider(this._handler) {
+  PlayerProvider(
+    this._handler, {
+    OnAudioQuery? audioQuery,
+    SongLoader? songLoader,
+    ArtworkLoader? artworkLoader,
+    TempDirProvider? tempDirProvider,
+  })  : _audioQuery = audioQuery ?? OnAudioQuery(),
+        _songLoader = songLoader,
+        _artworkLoader = artworkLoader,
+        _tempDirProvider = tempDirProvider ?? getTemporaryDirectory {
     _initListeners();
   }
 
   void _initListeners() {
-    _handler.playbackState.listen((state) {
+    _subs.add(_handler.playbackState.listen((state) {
       if (state.playing) {
         _playerState = PlayerState.playing;
       } else {
@@ -133,47 +191,49 @@ class PlayerProvider extends ChangeNotifier {
       // Cancel sleep timer on stop
       if (_playerState == PlayerState.stopped && _sleepTimerInstance != null) {
         _cancelSleepTimer();
-        notifyListeners();
       }
 
       _isShuffle = state.shuffleMode == AudioServiceShuffleMode.all;
       _repeatMode = state.repeatMode == AudioServiceRepeatMode.one
           ? SongRepeat.one
           : state.repeatMode == AudioServiceRepeatMode.all
-          ? SongRepeat.all
-          : SongRepeat.off;
+              ? SongRepeat.all
+              : SongRepeat.off;
 
       notifyListeners();
       _saveState();
-    });
+    }));
 
-    _handler.player.positionStream.listen((pos) {
+    _subs.add(_handler.player.positionStream.listen((pos) {
       _position = pos;
       notifyListeners();
-      if (pos.inSeconds % 5 == 0) {
+      final sec = pos.inSeconds;
+      if (sec != _lastSavedSecond && sec % 5 == 0) {
+        _lastSavedSecond = sec;
         _saveState();
       }
-    });
+    }));
 
-    _handler.player.durationStream.listen((dur) {
+    _subs.add(_handler.player.durationStream.listen((dur) {
       if (dur != null) {
         _duration = dur;
         notifyListeners();
       }
-    });
+    }));
 
-    _handler.player.currentIndexStream.listen((index) {
+    _subs.add(_handler.player.currentIndexStream.listen((index) {
       if (index != null && index >= 0 && index < _currentQueue.length) {
         _currentIndex = index;
+        _syncNotificationArtwork(_currentQueue[index]);
         notifyListeners();
         _saveState();
       }
-    });
+    }));
 
-    _handler.player.volumeStream.listen((val) {
-      _volume = val;
+    _subs.add(_handler.player.volumeStream.listen((val) {
+      _volume = _handler.isDucked ? _handler.userVolume : val;
       notifyListeners();
-    });
+    }));
   }
 
   // ─── Sleep Timer ───
@@ -186,6 +246,12 @@ class PlayerProvider extends ChangeNotifier {
       _savePrefs();
       return;
     }
+    _scheduleSleepTimer(duration);
+    notifyListeners();
+    _savePrefs();
+  }
+
+  void _scheduleSleepTimer(SleepTimerDuration duration) {
     final minutes = switch (duration) {
       SleepTimerDuration.fifteen => 15,
       SleepTimerDuration.thirty => 30,
@@ -198,8 +264,6 @@ class PlayerProvider extends ChangeNotifier {
         _onSleepTimerFired,
       );
     }
-    notifyListeners();
-    _savePrefs();
   }
 
   void _cancelSleepTimer() {
@@ -225,16 +289,37 @@ class PlayerProvider extends ChangeNotifier {
     _sortSongs();
   }
 
-  void _sortSongs() {
+  void _sortSongsList(List<Song> list) {
+    int compareText(String a, String b) =>
+        a.toLowerCase().compareTo(b.toLowerCase());
+
     switch (_sortField) {
       case SongSortField.title:
-        _songs.sort((a, b) => a.title.compareTo(b.title));
+        list.sort((a, b) {
+          final cmp = compareText(a.title, b.title);
+          return cmp != 0 ? cmp : compareText(a.artist, b.artist);
+        });
       case SongSortField.artist:
-        _songs.sort((a, b) => a.artist.compareTo(b.artist));
+        list.sort((a, b) {
+          final cmp = compareText(a.artist, b.artist);
+          if (cmp != 0) return cmp;
+          final albumCmp = compareText(a.album, b.album);
+          return albumCmp != 0 ? albumCmp : compareText(a.title, b.title);
+        });
       case SongSortField.album:
-        _songs.sort((a, b) => a.album.compareTo(b.album));
+        list.sort((a, b) {
+          final cmp = compareText(a.album, b.album);
+          return cmp != 0 ? cmp : compareText(a.title, b.title);
+        });
     }
-    _rebuildQueue();
+  }
+
+  void _sortSongs() {
+    _sortSongsList(_songs);
+    // Avoid interrupting active playback or clobbering a custom album/playlist queue
+    if (_currentIndex < 0 && _playerState == PlayerState.stopped) {
+      _rebuildQueue();
+    }
     notifyListeners();
   }
 
@@ -243,10 +328,9 @@ class PlayerProvider extends ChangeNotifier {
   Future<void> rescanLibrary() async {
     if (!_hasPermission) return;
     _artworkCache.clear();
+    _artFileCache.clear();
     await loadSongs();
   }
-
-
 
   // ─── Reset Settings ───
 
@@ -259,12 +343,20 @@ class PlayerProvider extends ChangeNotifier {
     _favoriteSongIds = [];
     _volume = 1.0;
     _artworkCache.clear();
+    _artFileCache.clear();
     _playlists = [];
     _ipodTheme = 'classic';
+    _equalizerPreset = EqualizerPreset.off;
+    _clickSoundEnabled = true;
+    _hapticEnabled = true;
+    ClickService().soundEnabled = true;
+    ClickService().hapticEnabled = true;
 
+    await _handler.stop();
     await _handler.setShuffleMode(AudioServiceShuffleMode.none);
     await _handler.setRepeatMode(AudioServiceRepeatMode.none);
-    await _handler.player.setVolume(1.0);
+    await _handler.setUserVolume(1.0);
+    await _handler.applyEqualizerPreset(EqualizerPreset.off);
 
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -278,9 +370,10 @@ class PlayerProvider extends ChangeNotifier {
   // ─── Playlists ───
 
   void createPlaylist(String name) {
-    if (name.trim().isEmpty) return;
-    if (hasPlaylist(name)) return;
-    _playlists.add(Playlist(name: name.trim(), songIds: []));
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) return;
+    if (hasPlaylist(trimmed)) return;
+    _playlists.add(Playlist(name: trimmed, songIds: []));
     notifyListeners();
     _savePrefs();
   }
@@ -314,12 +407,32 @@ class PlayerProvider extends ChangeNotifier {
     _savePrefs();
   }
 
+  void moveSongInPlaylist(String name, int oldIndex, int newIndex) {
+    final idx = _playlists.indexWhere((p) => p.name == name);
+    if (idx < 0) return;
+    final ids = List<int>.from(_playlists[idx].songIds);
+    if (oldIndex < 0 ||
+        oldIndex >= ids.length ||
+        newIndex < 0 ||
+        newIndex >= ids.length ||
+        oldIndex == newIndex) {
+      return;
+    }
+    final moved = ids.removeAt(oldIndex);
+    ids.insert(newIndex, moved);
+    _playlists[idx] = _playlists[idx].copyWith(songIds: ids);
+    notifyListeners();
+    _savePrefs();
+  }
+
   void renamePlaylist(String oldName, String newName) {
-    if (newName.trim().isEmpty) return;
-    if (oldName == newName) return;
+    final trimmed = newName.trim();
+    if (trimmed.isEmpty) return;
+    if (oldName == trimmed) return;
+    if (hasPlaylist(trimmed)) return;
     final idx = _playlists.indexWhere((p) => p.name == oldName);
     if (idx < 0) return;
-    _playlists[idx] = _playlists[idx].copyWith(name: newName.trim());
+    _playlists[idx] = _playlists[idx].copyWith(name: trimmed);
     notifyListeners();
     _savePrefs();
   }
@@ -329,19 +442,39 @@ class PlayerProvider extends ChangeNotifier {
   Future<bool> requestPermission() async {
     if (await Permission.audio.isGranted) {
       _hasPermission = true;
+      await _requestNotificationPermissionIfNeeded();
       notifyListeners();
       return true;
     }
     var status = await Permission.audio.request();
     if (status.isGranted) {
       _hasPermission = true;
+      await _requestNotificationPermissionIfNeeded();
       notifyListeners();
       return true;
     }
     status = await Permission.storage.request();
     _hasPermission = status.isGranted;
+    if (_hasPermission) {
+      await _requestNotificationPermissionIfNeeded();
+    }
     notifyListeners();
     return _hasPermission;
+  }
+
+  Future<void> _requestNotificationPermissionIfNeeded() async {
+    try {
+      if (await Permission.notification.isDenied) {
+        await Permission.notification.request();
+      }
+    } catch (_) {
+      // Non-Android platforms or tests may not register permission handlers
+    }
+  }
+
+  @visibleForTesting
+  void setHasPermissionForTest(bool value) {
+    _hasPermission = value;
   }
 
   // ─── Load songs ───
@@ -352,49 +485,64 @@ class PlayerProvider extends ChangeNotifier {
     notifyListeners();
 
     try {
-      final sortType = switch (_sortField) {
-        SongSortField.title => SongSortType.TITLE,
-        SongSortField.artist => SongSortType.ARTIST,
-        SongSortField.album => SongSortType.ALBUM,
-      };
+      if (!_prefsLoaded) {
+        await _loadSavedPrefs();
+      }
 
-      final songModels = await _audioQuery.querySongs(
-        sortType: sortType,
-        orderType: OrderType.ASC_OR_SMALLER,
-        uriType: UriType.EXTERNAL,
-        ignoreCase: true,
-      );
+      if (_songLoader != null) {
+        _songs = List<Song>.from(await _songLoader(_sortField));
+      } else {
+        final sortType = switch (_sortField) {
+          SongSortField.title => SongSortType.TITLE,
+          SongSortField.artist => SongSortType.ARTIST,
+          SongSortField.album => SongSortType.ALBUM,
+        };
 
-      _songs = songModels
-          .where((s) {
-            if (s.duration == null || s.duration! < 30000) return false;
-            if (s.isMusic != null && !s.isMusic!) return false;
+        final songModels = await _audioQuery.querySongs(
+          sortType: sortType,
+          orderType: OrderType.ASC_OR_SMALLER,
+          uriType: UriType.EXTERNAL,
+          ignoreCase: true,
+        );
 
-            final path = s.data.toLowerCase();
-            final title = (s.title).toLowerCase();
-            final displayName = (s.displayName).toLowerCase();
+        _songs = songModels
+            .where((s) {
+              if (s.duration == null || s.duration! < 30000) return false;
+              if (s.isMusic != null && !s.isMusic!) return false;
 
-            if (path.contains('whatsapp') || path.contains('telegram')) {
-              return false;
-            }
-            if (title.startsWith('aud_') ||
-                title.startsWith('aud-') ||
-                title.startsWith('ptt-')) {
-              return false;
-            }
-            if (displayName.startsWith('aud_') ||
-                displayName.startsWith('aud-') ||
-                displayName.startsWith('ptt-')) {
-              return false;
-            }
+              final path = s.data.toLowerCase();
+              final title = s.title.toLowerCase();
+              final displayName = s.displayName.toLowerCase();
 
-            return true;
-          })
-          .map((s) => Song.fromSongModel(s))
-          .toList();
+              if (path.contains('whatsapp') || path.contains('telegram')) {
+                return false;
+              }
+              if (title.startsWith('aud_') ||
+                  title.startsWith('aud-') ||
+                  title.startsWith('ptt-')) {
+                return false;
+              }
+              if (displayName.startsWith('aud_') ||
+                  displayName.startsWith('aud-') ||
+                  displayName.startsWith('ptt-')) {
+                return false;
+              }
 
-      await _rebuildQueue();
-      await _loadSavedState();
+              return true;
+            })
+            .map((s) => Song.fromSongModel(s))
+            .toList();
+      }
+
+      _sortSongsList(_songs);
+
+      if (!_stateLoaded ||
+          (_currentIndex < 0 && _playerState == PlayerState.stopped)) {
+        await _rebuildQueue();
+        if (!_stateLoaded) {
+          await _restorePlaybackState();
+        }
+      }
     } catch (e) {
       debugPrint('Error loading songs: $e');
     }
@@ -404,25 +552,18 @@ class PlayerProvider extends ChangeNotifier {
   }
 
   Future<void> _sortAndRebuild() async {
-    _sortSongs();
+    _sortSongsList(_songs);
+    _currentIndex = -1;
+    _position = Duration.zero;
     await _rebuildQueue();
   }
 
+  List<MediaItem> _toMediaItems(List<Song> songs) =>
+      songs.map(_toMediaItem).toList();
+
   Future<void> _rebuildQueue() async {
     _currentQueue = List.from(_songs);
-    final mediaItems = _songs
-        .map(
-          (s) => MediaItem(
-            id: s.id.toString(),
-            title: s.title,
-            artist: s.artist,
-            album: s.album,
-            duration: Duration(milliseconds: s.duration),
-            extras: {'filePath': s.data ?? ''},
-          ),
-        )
-        .toList();
-    await _handler.updateQueue(mediaItems);
+    await _handler.updateQueue(_toMediaItems(_currentQueue));
   }
 
   // ─── Artwork ───
@@ -430,12 +571,14 @@ class PlayerProvider extends ChangeNotifier {
   Future<Uint8List?> getArtwork(int songId) async {
     if (_artworkCache.containsKey(songId)) return _artworkCache[songId];
     try {
-      final artwork = await _audioQuery.queryArtwork(
-        songId,
-        ArtworkType.AUDIO,
-        quality: 100,
-        size: 300,
-      );
+      final artwork = _artworkLoader != null
+          ? await _artworkLoader(songId)
+          : await _audioQuery.queryArtwork(
+              songId,
+              ArtworkType.AUDIO,
+              quality: 100,
+              size: 300,
+            );
       _artworkCache[songId] = artwork;
       return artwork;
     } catch (e) {
@@ -444,7 +587,60 @@ class PlayerProvider extends ChangeNotifier {
     }
   }
 
-  // ─── Playback controls ───
+  Future<void> _syncNotificationArtwork(Song song) {
+    final key = song.albumId != null ? 'album_${song.albumId}' : 'song_${song.id}';
+    final cachedUri = _artFileCache[key];
+    if (cachedUri != null) {
+      return _handler.updateMediaItemArt(song.id.toString(), cachedUri);
+    }
+
+    final inFlight = _artSyncInFlight[key];
+    if (inFlight != null) {
+      return inFlight.then((_) {
+        final uri = _artFileCache[key];
+        if (uri != null) {
+          return _handler.updateMediaItemArt(song.id.toString(), uri);
+        }
+      });
+    }
+
+    final future = () async {
+      try {
+        final bytes = await getArtwork(song.id);
+        if (bytes == null || bytes.isEmpty) return;
+        final tempDir = await _tempDirProvider();
+        final file = File(p.join(tempDir.path, 'jalplay_art_$key.jpg'));
+        if (!await file.exists()) {
+          await file.writeAsBytes(bytes, flush: true);
+        }
+        final uri = Uri.file(file.path);
+        _artFileCache[key] = uri;
+        await _handler.updateMediaItemArt(song.id.toString(), uri);
+      } catch (e) {
+        debugPrint('JALPlay: Error caching notification artwork: $e');
+      } finally {
+        _artSyncInFlight.remove(key);
+      }
+    }();
+
+    _artSyncInFlight[key] = future;
+    return future;
+  }
+
+  MediaItem _toMediaItem(Song s) {
+    final artKey = s.albumId != null ? 'album_${s.albumId}' : 'song_${s.id}';
+    return MediaItem(
+      id: s.id.toString(),
+      title: s.title,
+      artist: s.artist,
+      album: s.album,
+      duration: Duration(milliseconds: s.duration),
+      artUri: _artFileCache[artKey],
+      extras: {'filePath': s.data ?? ''},
+    );
+  }
+
+  // ─── Playback & Queue controls ───
 
   Future<void> playSong(int index, {List<Song>? queue}) async {
     final targetQueue = queue ?? _songs;
@@ -462,23 +658,82 @@ class PlayerProvider extends ChangeNotifier {
 
     if (queueChanged) {
       _currentQueue = List.from(targetQueue);
-      final mediaItems = _currentQueue
-          .map(
-            (s) => MediaItem(
-              id: s.id.toString(),
-              title: s.title,
-              artist: s.artist,
-              album: s.album,
-              duration: Duration(milliseconds: s.duration),
-              extras: {'filePath': s.data ?? ''},
-            ),
-          )
-          .toList();
-      await _handler.updateQueue(mediaItems);
+      await _handler.updateQueue(_toMediaItems(_currentQueue));
     }
 
     _currentIndex = index;
     await _handler.playIndex(index);
+    unawaited(_syncNotificationArtwork(_currentQueue[index]));
+    notifyListeners();
+  }
+
+  Future<void> playQueueItem(int index) async {
+    if (index < 0 || index >= _currentQueue.length) return;
+    _currentIndex = index;
+    await _handler.playIndex(index);
+    unawaited(_syncNotificationArtwork(_currentQueue[index]));
+    notifyListeners();
+  }
+
+  Future<void> playNext(Song song) async {
+    if (_currentQueue.isEmpty || _currentIndex < 0) {
+      await playSong(0, queue: [song]);
+      return;
+    }
+    final insertIndex = (_currentIndex + 1).clamp(0, _currentQueue.length);
+    _currentQueue.insert(insertIndex, song);
+    await _handler.insertQueueItemAt(insertIndex, _toMediaItem(song));
+    notifyListeners();
+  }
+
+  Future<void> addToQueue(Song song) async {
+    if (_currentQueue.isEmpty) {
+      _currentQueue = [song];
+      await _handler.updateQueue([_toMediaItem(song)]);
+      notifyListeners();
+      return;
+    }
+    _currentQueue.add(song);
+    await _handler.addQueueItem(_toMediaItem(song));
+    notifyListeners();
+  }
+
+  Future<void> removeFromQueue(int index) async {
+    if (index < 0 || index >= _currentQueue.length) return;
+    _currentQueue.removeAt(index);
+    await _handler.removeQueueItemAt(index);
+
+    if (_currentQueue.isEmpty) {
+      _currentIndex = -1;
+      await _handler.stop();
+    } else if (index < _currentIndex) {
+      _currentIndex--;
+    } else if (index == _currentIndex) {
+      _currentIndex = _currentIndex.clamp(0, _currentQueue.length - 1);
+    }
+    notifyListeners();
+  }
+
+  Future<void> moveQueueItem(int oldIndex, int newIndex) async {
+    if (oldIndex < 0 ||
+        oldIndex >= _currentQueue.length ||
+        newIndex < 0 ||
+        newIndex >= _currentQueue.length ||
+        oldIndex == newIndex) {
+      return;
+    }
+    final moved = _currentQueue.removeAt(oldIndex);
+    _currentQueue.insert(newIndex, moved);
+
+    if (_currentIndex == oldIndex) {
+      _currentIndex = newIndex;
+    } else if (oldIndex < _currentIndex && newIndex >= _currentIndex) {
+      _currentIndex--;
+    } else if (oldIndex > _currentIndex && newIndex <= _currentIndex) {
+      _currentIndex++;
+    }
+
+    await _handler.moveQueueItem(oldIndex, newIndex);
     notifyListeners();
   }
 
@@ -488,7 +743,10 @@ class PlayerProvider extends ChangeNotifier {
     } else if (_playerState == PlayerState.paused) {
       await _handler.play();
     } else if (_currentIndex >= 0) {
-      await playSong(_currentIndex);
+      await playSong(
+        _currentIndex,
+        queue: _currentQueue.isNotEmpty ? _currentQueue : null,
+      );
     }
   }
 
@@ -512,7 +770,9 @@ class PlayerProvider extends ChangeNotifier {
 
   Future<void> setVolume(double val) async {
     final clamped = val.clamp(0.0, 1.0);
-    await _handler.player.setVolume(clamped);
+    _volume = clamped;
+    notifyListeners();
+    await _handler.setUserVolume(clamped);
   }
 
   void toggleShuffle() {
@@ -542,7 +802,8 @@ class PlayerProvider extends ChangeNotifier {
     for (final s in _songs) {
       set.add(s.artist);
     }
-    return set.toList()..sort();
+    return set.toList()
+      ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
   }
 
   List<String> get albums {
@@ -550,7 +811,53 @@ class PlayerProvider extends ChangeNotifier {
     for (final s in _songs) {
       set.add(s.album);
     }
-    return set.toList()..sort();
+    return set.toList()
+      ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+  }
+
+  List<String> get genres {
+    final set = <String>{};
+    for (final s in _songs) {
+      set.add(s.genre);
+    }
+    return set.toList()
+      ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+  }
+
+  List<String> get folderPaths {
+    final set = <String>{};
+    for (final s in _songs) {
+      if (s.folderPath.isNotEmpty) {
+        set.add(s.folderPath);
+      }
+    }
+    final list = set.toList();
+    list.sort((a, b) {
+      final nameCmp = p
+          .basename(a)
+          .toLowerCase()
+          .compareTo(p.basename(b).toLowerCase());
+      return nameCmp != 0 ? nameCmp : a.toLowerCase().compareTo(b.toLowerCase());
+    });
+    return list;
+  }
+
+  String folderDisplayName(String folderPath) {
+    if (folderPath.isEmpty) return 'Pasta Desconhecida';
+    final name = p.basename(folderPath);
+    if (name.isEmpty) return folderPath;
+    final hasDuplicateName = folderPaths.any(
+      (other) =>
+          other != folderPath &&
+          p.basename(other).toLowerCase() == name.toLowerCase(),
+    );
+    if (hasDuplicateName) {
+      final parent = p.basename(p.dirname(folderPath));
+      if (parent.isNotEmpty && parent != '.' && parent != p.separator) {
+        return '$parent/$name';
+      }
+    }
+    return name;
   }
 
   List<Song> songsByArtist(String artist) =>
@@ -558,6 +865,12 @@ class PlayerProvider extends ChangeNotifier {
 
   List<Song> songsByAlbum(String album) =>
       _songs.where((s) => s.album == album).toList();
+
+  List<Song> songsByGenre(String genre) =>
+      _songs.where((s) => s.genre == genre).toList();
+
+  List<Song> songsByFolder(String folderPath) =>
+      _songs.where((s) => s.folderPath == folderPath).toList();
 
   List<Song> search(String query) {
     if (query.trim().isEmpty) return _songs;
@@ -567,7 +880,8 @@ class PlayerProvider extends ChangeNotifier {
           (s) =>
               s.title.toLowerCase().contains(q) ||
               s.artist.toLowerCase().contains(q) ||
-              s.album.toLowerCase().contains(q),
+              s.album.toLowerCase().contains(q) ||
+              s.genre.toLowerCase().contains(q),
         )
         .toList();
   }
@@ -592,6 +906,47 @@ class PlayerProvider extends ChangeNotifier {
     }
   }
 
+  // ─── External Audio (ACTION_VIEW) ───
+
+  Future<void> playExternalUri(String uri, {String? title}) async {
+    final trimmed = uri.trim();
+    if (trimmed.isEmpty) return;
+
+    // Match against loaded library first so album art & full queue work if present.
+    final parsed = Uri.tryParse(trimmed);
+    final decodedPath = (parsed != null && parsed.scheme == 'file')
+        ? parsed.toFilePath()
+        : trimmed;
+    final libIdx = _songs.indexWhere(
+      (s) => s.data == trimmed || s.data == decodedPath,
+    );
+    if (libIdx >= 0) {
+      await playSong(libIdx);
+      return;
+    }
+
+    String resolvedTitle = title?.trim() ?? '';
+    if (resolvedTitle.isEmpty) {
+      final pathPart = parsed != null && parsed.path.isNotEmpty
+          ? parsed.path
+          : trimmed;
+      resolvedTitle = p.basenameWithoutExtension(pathPart);
+    }
+    if (resolvedTitle.isEmpty) {
+      resolvedTitle = 'Áudio Externo';
+    }
+
+    final externalSong = Song(
+      id: -(trimmed.hashCode.abs() + 1),
+      title: resolvedTitle,
+      artist: 'Arquivo Externo',
+      album: '',
+      duration: 0,
+      data: trimmed,
+    );
+    await playSong(0, queue: [externalSong]);
+  }
+
   // ─── Persistence ───
 
   Future<void> _saveState() async {
@@ -600,7 +955,7 @@ class PlayerProvider extends ChangeNotifier {
     try {
       final prefs = await SharedPreferences.getInstance();
       final song = currentSong;
-      if (song != null) {
+      if (song != null && song.id >= 0) {
         await prefs.setString('jalplay_last_song_id', song.id.toString());
         await prefs.setInt(
           'jalplay_last_position_ms',
@@ -620,6 +975,9 @@ class PlayerProvider extends ChangeNotifier {
       await prefs.setString('jalplay_sleep_timer', _sleepTimer.name);
       await prefs.setString('jalplay_sort_field', _sortField.name);
       await prefs.setString('jalplay_ipod_theme', _ipodTheme);
+      await prefs.setString('jalplay_equalizer', _equalizerPreset.name);
+      await prefs.setBool('jalplay_click_sound', _clickSoundEnabled);
+      await prefs.setBool('jalplay_haptic', _hapticEnabled);
       await prefs.setString(
         'jalplay_playlists',
         Playlist.encodeList(_playlists),
@@ -629,11 +987,10 @@ class PlayerProvider extends ChangeNotifier {
     }
   }
 
-  Future<void> _loadSavedState() async {
+  Future<void> _loadSavedPrefs() async {
     try {
       final prefs = await SharedPreferences.getInstance();
 
-      // Settings
       final savedSleep = prefs.getString('jalplay_sleep_timer');
       if (savedSleep != null) {
         _sleepTimer = SleepTimerDuration.values.firstWhere(
@@ -641,20 +998,10 @@ class PlayerProvider extends ChangeNotifier {
           orElse: () => SleepTimerDuration.off,
         );
         if (_sleepTimer != SleepTimerDuration.off) {
-          final minutes = switch (_sleepTimer) {
-            SleepTimerDuration.fifteen => 15,
-            SleepTimerDuration.thirty => 30,
-            SleepTimerDuration.sixty => 60,
-            _ => 0,
-          };
-          if (minutes > 0) {
-            _sleepTimerInstance = Timer(
-              Duration(minutes: minutes),
-              _onSleepTimerFired,
-            );
-          }
+          _scheduleSleepTimer(_sleepTimer);
         }
       }
+
       final savedSort = prefs.getString('jalplay_sort_field');
       if (savedSort != null) {
         _sortField = SongSortField.values.firstWhere(
@@ -664,41 +1011,57 @@ class PlayerProvider extends ChangeNotifier {
       }
       _ipodTheme = prefs.getString('jalplay_ipod_theme') ?? 'classic';
 
-      // Playlists
+      final savedEq = prefs.getString('jalplay_equalizer');
+      if (savedEq != null) {
+        _equalizerPreset = EqualizerPreset.values.firstWhere(
+          (e) => e.name == savedEq,
+          orElse: () => EqualizerPreset.off,
+        );
+        await _handler.applyEqualizerPreset(_equalizerPreset);
+      }
+
+      _clickSoundEnabled = prefs.getBool('jalplay_click_sound') ?? true;
+      _hapticEnabled = prefs.getBool('jalplay_haptic') ?? true;
+      ClickService().soundEnabled = _clickSoundEnabled;
+      ClickService().hapticEnabled = _hapticEnabled;
+
       final savedPlaylists = prefs.getString('jalplay_playlists');
       if (savedPlaylists != null && savedPlaylists.isNotEmpty) {
         _playlists = Playlist.decodeList(savedPlaylists);
       }
 
-      // Favorites
       final savedFavorites = prefs.getStringList('jalplay_favorites');
       if (savedFavorites != null) {
         _favoriteSongIds = savedFavorites
-            .map((idStr) => int.parse(idStr))
+            .map((idStr) => int.tryParse(idStr))
+            .whereType<int>()
             .toList();
       }
+    } catch (e) {
+      debugPrint('Error loading saved prefs: $e');
+    } finally {
+      _prefsLoaded = true;
+    }
+  }
 
-      // Shuffle
+  Future<void> _restorePlaybackState() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+
       final savedShuffle = prefs.getBool('jalplay_is_shuffle') ?? false;
       final shuffleMode = savedShuffle
           ? AudioServiceShuffleMode.all
           : AudioServiceShuffleMode.none;
       await _handler.setShuffleMode(shuffleMode);
 
-      // Repeat
       final savedRepeat = prefs.getString('jalplay_repeat_mode') ?? 'off';
-      AudioServiceRepeatMode repeatMode;
-      switch (savedRepeat) {
-        case 'one':
-          repeatMode = AudioServiceRepeatMode.one;
-        case 'all':
-          repeatMode = AudioServiceRepeatMode.all;
-        default:
-          repeatMode = AudioServiceRepeatMode.none;
-      }
+      final repeatMode = switch (savedRepeat) {
+        'one' => AudioServiceRepeatMode.one,
+        'all' => AudioServiceRepeatMode.all,
+        _ => AudioServiceRepeatMode.none,
+      };
       await _handler.setRepeatMode(repeatMode);
 
-      // Restore song & position
       final lastSongId = prefs.getString('jalplay_last_song_id');
       final lastPositionMs = prefs.getInt('jalplay_last_position_ms') ?? 0;
       if (lastSongId != null) {
@@ -711,6 +1074,7 @@ class PlayerProvider extends ChangeNotifier {
             idx,
             Duration(milliseconds: lastPositionMs),
           );
+          await _syncNotificationArtwork(_songs[idx]);
           notifyListeners();
         }
       }
@@ -724,11 +1088,15 @@ class PlayerProvider extends ChangeNotifier {
 
   Future<void> shutdown() async {
     await _handler.stop();
-    exit(0);
+    await SystemNavigator.pop();
   }
 
   @override
   void dispose() {
+    for (final sub in _subs) {
+      sub.cancel();
+    }
+    _subs.clear();
     _sleepTimerInstance?.cancel();
     _handler.disposePlayer();
     super.dispose();

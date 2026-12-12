@@ -7,24 +7,56 @@ import '../widgets/status_header.dart';
 
 class SearchScreen extends StatefulWidget {
   final Function(int globalIndex) onSongSelected;
+  final int selectedIndex;
+  final ValueChanged<int>? onResultsCountChanged;
+  final ValueChanged<int>? onSelectedIndexChanged;
 
-  const SearchScreen({super.key, required this.onSongSelected});
+  const SearchScreen({
+    super.key,
+    required this.onSongSelected,
+    this.selectedIndex = 0,
+    this.onResultsCountChanged,
+    this.onSelectedIndexChanged,
+  });
 
   @override
-  State<SearchScreen> createState() => _SearchScreenState();
+  State<SearchScreen> createState() => SearchScreenState();
 }
 
-class _SearchScreenState extends State<SearchScreen> {
+class SearchScreenState extends State<SearchScreen> {
   String _query = '';
   List<Song> _results = [];
-  int _selectedIndex = 0;
+  int _localSelectedIndex = 0;
+
+  int get _effectiveSelectedIndex =>
+      widget.onSelectedIndexChanged != null ? widget.selectedIndex : _localSelectedIndex;
 
   void _onQueryChanged(String q, PlayerProvider provider) {
+    final nextResults = q.trim().isEmpty ? <Song>[] : provider.search(q);
     setState(() {
       _query = q;
-      _results = provider.search(q);
-      _selectedIndex = 0;
+      _results = nextResults;
+      _localSelectedIndex = 0;
     });
+    widget.onResultsCountChanged?.call(nextResults.length);
+    widget.onSelectedIndexChanged?.call(0);
+  }
+
+  void selectCurrent() {
+    if (_results.isEmpty) return;
+    final idx = _effectiveSelectedIndex.clamp(0, _results.length - 1);
+    _activateResult(idx, context.read<PlayerProvider>());
+  }
+
+  void _activateResult(int i, PlayerProvider provider) {
+    if (i < 0 || i >= _results.length) return;
+    setState(() => _localSelectedIndex = i);
+    widget.onSelectedIndexChanged?.call(i);
+    final song = _results[i];
+    final globalIndex = provider.songs.indexWhere((s) => s.id == song.id);
+    if (globalIndex >= 0) {
+      widget.onSongSelected(globalIndex);
+    }
   }
 
   @override
@@ -32,6 +64,9 @@ class _SearchScreenState extends State<SearchScreen> {
     return Consumer<PlayerProvider>(
       builder: (context, provider, _) {
         final theme = ipodThemes[provider.ipodTheme] ?? ipodThemes['classic']!;
+        final activeIndex = _results.isEmpty
+            ? 0
+            : _effectiveSelectedIndex.clamp(0, _results.length - 1);
 
         return Column(
           children: [
@@ -40,10 +75,10 @@ class _SearchScreenState extends State<SearchScreen> {
               height: 20,
               color: theme.primary,
               padding: const EdgeInsets.symmetric(horizontal: 8),
-              child: Row(
+              child: const Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  const Row(
+                  Row(
                     children: [
                       Icon(Icons.search, color: Colors.white, size: 11),
                       SizedBox(width: 4),
@@ -58,7 +93,7 @@ class _SearchScreenState extends State<SearchScreen> {
                       ),
                     ],
                   ),
-                  const StatusBadges(),
+                  StatusBadges(),
                 ],
               ),
             ),
@@ -70,8 +105,7 @@ class _SearchScreenState extends State<SearchScreen> {
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
               child: Row(
                 children: [
-                  Icon(Icons.search,
-                      color: theme.subtitleColor, size: 12),
+                  Icon(Icons.search, color: theme.subtitleColor, size: 12),
                   const SizedBox(width: 4),
                   Expanded(
                     child: TextField(
@@ -100,8 +134,11 @@ class _SearchScreenState extends State<SearchScreen> {
                   if (_query.isNotEmpty)
                     GestureDetector(
                       onTap: () => _onQueryChanged('', provider),
-                      child: Icon(Icons.clear,
-                          color: theme.subtitleColor, size: 12),
+                      child: Icon(
+                        Icons.clear,
+                        color: theme.subtitleColor,
+                        size: 12,
+                      ),
                     ),
                 ],
               ),
@@ -109,7 +146,7 @@ class _SearchScreenState extends State<SearchScreen> {
 
             // ─── Results ───
             Expanded(
-              child: _query.isEmpty
+              child: _query.trim().isEmpty
                   ? Center(
                       child: Text(
                         'Busque por título,\nartista ou álbum',
@@ -139,15 +176,8 @@ class _SearchScreenState extends State<SearchScreen> {
                           title: '${_results.length} resultados',
                           items: _results.map((s) => s.title).toList(),
                           subtitles: _results.map((s) => s.artist).toList(),
-                          selectedIndex: _selectedIndex,
-                          onSelect: (i) {
-                            setState(() => _selectedIndex = i);
-                            final song = _results[i];
-                            final globalIndex = provider.songs
-                                .indexWhere((s) => s.id == song.id);
-                            widget.onSongSelected(
-                                globalIndex >= 0 ? globalIndex : i);
-                          },
+                          selectedIndex: activeIndex,
+                          onSelect: (i) => _activateResult(i, provider),
                           isPlaying: (i) =>
                               i < _results.length &&
                               provider.currentSong?.id == _results[i].id &&

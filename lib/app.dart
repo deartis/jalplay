@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'providers/player_provider.dart';
+import 'providers/update_provider.dart';
 import 'screens/ipod_screen.dart';
 import 'services/audio_handler.dart';
 
@@ -10,8 +11,11 @@ class JalPlayApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ChangeNotifierProvider(
-      create: (_) => PlayerProvider(handler),
+    return MultiProvider(
+      providers: [
+        ChangeNotifierProvider(create: (_) => PlayerProvider(handler)),
+        ChangeNotifierProvider(create: (_) => UpdateProvider()),
+      ],
       child: MaterialApp(
         title: 'JALPlay',
         debugShowCheckedModeBanner: false,

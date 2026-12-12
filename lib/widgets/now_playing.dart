@@ -6,7 +6,9 @@ import '../providers/player_provider.dart' show PlayerProvider, SongRepeat, ipod
 import 'status_header.dart';
 
 class NowPlayingScreen extends StatefulWidget {
-  const NowPlayingScreen({super.key});
+  final bool isScrubbing;
+
+  const NowPlayingScreen({super.key, this.isScrubbing = false});
 
   @override
   State<NowPlayingScreen> createState() => _NowPlayingScreenState();
@@ -15,6 +17,7 @@ class NowPlayingScreen extends StatefulWidget {
 class _NowPlayingScreenState extends State<NowPlayingScreen>
     with SingleTickerProviderStateMixin {
   late AnimationController _rotationController;
+  PlayerProvider? _provider;
   Uint8List? _artwork;
   int? _lastSongId;
 
@@ -28,18 +31,45 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final provider = context.read<PlayerProvider>();
+    if (_provider != provider) {
+      _provider?.removeListener(_onProviderChanged);
+      _provider = provider;
+      _provider?.addListener(_onProviderChanged);
+      _syncArtwork();
+    }
+  }
+
+  void _onProviderChanged() {
+    if (!mounted) return;
+    _syncArtwork();
+  }
+
+  @override
   void dispose() {
+    _provider?.removeListener(_onProviderChanged);
     _rotationController.dispose();
     super.dispose();
   }
 
-  Future<void> _loadArtwork(PlayerProvider provider) async {
-    final song = provider.currentSong;
-    if (song == null) return;
+  Future<void> _syncArtwork() async {
+    final provider = _provider;
+    final song = provider?.currentSong;
+    if (song == null) {
+      if (_lastSongId != null || _artwork != null) {
+        _lastSongId = null;
+        if (mounted) setState(() => _artwork = null);
+      }
+      return;
+    }
     if (song.id == _lastSongId) return;
     _lastSongId = song.id;
-    final art = await provider.getArtwork(song.id);
-    if (mounted) setState(() => _artwork = art);
+    final art = await provider!.getArtwork(song.id);
+    if (mounted && _provider?.currentSong?.id == song.id) {
+      setState(() => _artwork = art);
+    }
   }
 
   String _formatDuration(Duration d) {
@@ -59,9 +89,6 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
           _rotationController.stop();
         }
 
-        // Load artwork lazily
-        _loadArtwork(provider);
-
         final song = provider.currentSong;
 
         final theme = ipodThemes[provider.ipodTheme] ?? ipodThemes['classic']!;
@@ -78,9 +105,9 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    const Text(
-                      'Tocando Agora',
-                      style: TextStyle(
+                    Text(
+                      widget.isScrubbing ? 'Avançar / Voltar' : 'Tocando Agora',
+                      style: const TextStyle(
                         color: Colors.white,
                         fontSize: 10,
                         fontWeight: FontWeight.bold,
@@ -94,192 +121,251 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
 
               // ─── Album Art ───
               Expanded(
-                flex: 3,
                 child: Center(
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      RotationTransition(
-                        turns: _rotationController,
-                        child: Container(
-                          width: 95,
-                          height: 95,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: theme.darkAccent,
-                            border: Border.all(
-                              color: theme.primary,
-                              width: 3,
-                            ),
-                            boxShadow: [
-                              BoxShadow(
-                                color: theme.primary.withValues(alpha: 0.4),
-                                blurRadius: 20,
-                                spreadRadius: 4,
-                              ),
-                            ],
-                          ),
-                          child: ClipOval(
-                            child: _artwork != null
-                                ? Image.memory(_artwork!, fit: BoxFit.cover)
-                                : Icon(
-                                    Icons.music_note,
-                                    color: theme.primary,
-                                    size: 50,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          RotationTransition(
+                            turns: _rotationController,
+                            child: Container(
+                              width: 95,
+                              height: 95,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: theme.darkAccent,
+                                border: Border.all(
+                                  color: theme.primary,
+                                  width: 3,
+                                ),
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: theme.primary.withValues(alpha: 0.4),
+                                    blurRadius: 20,
+                                    spreadRadius: 4,
                                   ),
+                                ],
+                              ),
+                              child: ClipOval(
+                                child: _artwork != null
+                                    ? Image.memory(_artwork!, fit: BoxFit.cover)
+                                    : Icon(
+                                        Icons.music_note,
+                                        color: theme.primary,
+                                        size: 50,
+                                      ),
+                              ),
+                            ),
                           ),
-                        ),
+                          const SizedBox(height: 8),
+                          RetroVisualizer(
+                            isPlaying: provider.isPlaying,
+                            primaryColor: theme.primary,
+                            accentColor: theme.accent,
+                          ),
+                        ],
                       ),
-                      const SizedBox(height: 8),
-                      RetroVisualizer(
-                        isPlaying: provider.isPlaying,
-                        primaryColor: theme.primary,
-                        accentColor: theme.accent,
-                      ),
-                    ],
+                    ),
                   ),
                 ),
               ),
 
               // ─── Song Info ───
-              Expanded(
-                flex: 2,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      // Title
-                      Text(
-                        song?.title ?? 'Nenhuma Música',
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 14,
-                          fontWeight: FontWeight.bold,
-                          fontFamily: 'monospace',
-                        ),
-                        textAlign: TextAlign.center,
-                        overflow: TextOverflow.ellipsis,
-                        maxLines: 2,
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 2, 12, 6),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    // Title
+                    Text(
+                      song?.title ?? 'Nenhuma Música',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 14,
+                        fontWeight: FontWeight.bold,
+                        fontFamily: 'monospace',
                       ),
-                      const SizedBox(height: 4),
-                      // Artist
-                      Text(
-                        song?.artist ?? '',
-                        style: TextStyle(
-                          color: theme.accent,
-                          fontSize: 11,
-                          fontFamily: 'monospace',
-                        ),
-                        textAlign: TextAlign.center,
-                        overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.center,
+                      overflow: TextOverflow.ellipsis,
+                      maxLines: 2,
+                    ),
+                    const SizedBox(height: 2),
+                    // Artist
+                    Text(
+                      song?.artist ?? '',
+                      style: TextStyle(
+                        color: theme.accent,
+                        fontSize: 11,
+                        fontFamily: 'monospace',
                       ),
-                      // Album
-                      Text(
-                        song?.album ?? '',
-                        style: TextStyle(
-                          color: theme.subtitleColor,
-                          fontSize: 9,
-                          fontFamily: 'monospace',
-                        ),
-                        textAlign: TextAlign.center,
-                        overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.center,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    // Album
+                    Text(
+                      song?.album ?? '',
+                      style: TextStyle(
+                        color: theme.subtitleColor,
+                        fontSize: 9,
+                        fontFamily: 'monospace',
                       ),
+                      textAlign: TextAlign.center,
+                      overflow: TextOverflow.ellipsis,
+                    ),
 
-                      const SizedBox(height: 10),
+                    const SizedBox(height: 4),
 
-                      // ─── Progress ───
-                      Row(
-                        children: [
-                          Text(
-                            _formatDuration(provider.position),
-                            style: TextStyle(
-                              color: theme.accent,
-                              fontSize: 9,
-                              fontFamily: 'monospace',
-                            ),
+                    // ─── Progress ───
+                    Row(
+                      children: [
+                        Text(
+                          _formatDuration(provider.position),
+                          style: TextStyle(
+                            color: theme.accent,
+                            fontSize: 9,
+                            fontFamily: 'monospace',
                           ),
-                          Expanded(
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 6),
-                              child: GestureDetector(
-                                onHorizontalDragUpdate: (details) {
-                                  final box = context.findRenderObject() as RenderBox;
-                                  final dx = details.localPosition.dx / box.size.width;
-                                  final newPos = provider.duration * dx.clamp(0.0, 1.0);
-                                  provider.seekTo(newPos);
-                                },
-                                child: Container(
-                                  height: 4,
-                                  decoration: BoxDecoration(
-                                    color: theme.darkAccent,
-                                    borderRadius: BorderRadius.circular(2),
-                                  ),
-                                  child: FractionallySizedBox(
-                                    alignment: Alignment.centerLeft,
-                                    widthFactor: provider.progress,
-                                    child: Container(
-                                      decoration: BoxDecoration(
-                                        color: theme.primary,
-                                        borderRadius: BorderRadius.circular(2),
-                                      ),
+                        ),
+                        Expanded(
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                            child: LayoutBuilder(
+                              builder: (context, constraints) {
+                                void seekAt(Offset localPos) {
+                                  if (constraints.maxWidth <= 0) return;
+                                  final dx = (localPos.dx / constraints.maxWidth)
+                                      .clamp(0.0, 1.0);
+                                  provider.seekTo(provider.duration * dx);
+                                }
+
+                                return GestureDetector(
+                                  key: const Key('now_playing_progress_bar'),
+                                  behavior: HitTestBehavior.opaque,
+                                  onTapDown: (d) => seekAt(d.localPosition),
+                                  onHorizontalDragUpdate: (d) =>
+                                      seekAt(d.localPosition),
+                                  child: Padding(
+                                    padding:
+                                        const EdgeInsets.symmetric(vertical: 6),
+                                    child: Stack(
+                                      clipBehavior: Clip.none,
+                                      alignment: Alignment.centerLeft,
+                                      children: [
+                                        Container(
+                                          height: widget.isScrubbing ? 6 : 4,
+                                          decoration: BoxDecoration(
+                                            color: theme.darkAccent,
+                                            borderRadius:
+                                                BorderRadius.circular(3),
+                                            border: widget.isScrubbing
+                                                ? Border.all(
+                                                    color: theme.accent,
+                                                    width: 0.8,
+                                                  )
+                                                : null,
+                                          ),
+                                          child: FractionallySizedBox(
+                                            alignment: Alignment.centerLeft,
+                                            widthFactor: provider.progress,
+                                            child: Container(
+                                              decoration: BoxDecoration(
+                                                color: widget.isScrubbing
+                                                    ? theme.accent
+                                                    : theme.primary,
+                                                borderRadius:
+                                                    BorderRadius.circular(3),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                        if (widget.isScrubbing)
+                                          Positioned(
+                                            left: (constraints.maxWidth *
+                                                        provider.progress -
+                                                    4)
+                                                .clamp(
+                                                  0.0,
+                                                  math.max(
+                                                    0.0,
+                                                    constraints.maxWidth - 8,
+                                                  ),
+                                                ),
+                                            child: Transform.rotate(
+                                              angle: math.pi / 4,
+                                              child: Container(
+                                                width: 8,
+                                                height: 8,
+                                                decoration: BoxDecoration(
+                                                  color: Colors.white,
+                                                  border: Border.all(
+                                                    color: theme.primary,
+                                                    width: 1,
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                      ],
                                     ),
                                   ),
-                                ),
-                              ),
+                                );
+                              },
                             ),
                           ),
-                          Text(
-                            song != null
-                                ? _formatDuration(provider.duration)
-                                : '--:--',
-                            style: TextStyle(
-                              color: theme.accent,
-                              fontSize: 9,
-                              fontFamily: 'monospace',
-                            ),
-                          ),
-                        ],
-                      ),
-
-                      const SizedBox(height: 8),
-
-                      // ─── Controls row ───
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                        children: [
-                          _ControlButton(
-                            icon: Icons.replay_10,
+                        ),
+                        Text(
+                          song != null
+                              ? _formatDuration(provider.duration)
+                              : '--:--',
+                          style: TextStyle(
                             color: theme.accent,
-                            onTap: () => provider.rewind(seconds: 10),
+                            fontSize: 9,
+                            fontFamily: 'monospace',
                           ),
-                          _ControlButton(
-                            icon: provider.isShuffle
-                                ? Icons.shuffle
-                                : Icons.shuffle,
-                            color: provider.isShuffle
-                                ? theme.accent
-                                : theme.subtitleColor,
-                            onTap: provider.toggleShuffle,
-                          ),
-                          _ControlButton(
-                            icon: provider.repeatMode == SongRepeat.one
-                                ? Icons.repeat_one
-                                : Icons.repeat,
-                            color: provider.repeatMode != SongRepeat.off
-                                ? theme.accent
-                                : theme.subtitleColor,
-                            onTap: provider.toggleRepeat,
-                          ),
-                          _ControlButton(
-                            icon: Icons.forward_10,
-                            color: theme.accent,
-                            onTap: () => provider.fastForward(seconds: 10),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
+                        ),
+                      ],
+                    ),
+
+                    const SizedBox(height: 2),
+
+                    // ─── Controls row ───
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                      children: [
+                        _ControlButton(
+                          icon: Icons.replay_10,
+                          color: theme.accent,
+                          onTap: () => provider.rewind(seconds: 10),
+                        ),
+                        _ControlButton(
+                          icon: provider.isShuffle
+                              ? Icons.shuffle
+                              : Icons.shuffle,
+                          color: provider.isShuffle
+                              ? theme.accent
+                              : theme.subtitleColor,
+                          onTap: provider.toggleShuffle,
+                        ),
+                        _ControlButton(
+                          icon: provider.repeatMode == SongRepeat.one
+                              ? Icons.repeat_one
+                              : Icons.repeat,
+                          color: provider.repeatMode != SongRepeat.off
+                              ? theme.accent
+                              : theme.subtitleColor,
+                          onTap: provider.toggleRepeat,
+                        ),
+                        _ControlButton(
+                          icon: Icons.forward_10,
+                          color: theme.accent,
+                          onTap: () => provider.fastForward(seconds: 10),
+                        ),
+                      ],
+                    ),
+                  ],
                 ),
               ),
             ],

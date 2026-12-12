@@ -11,10 +11,14 @@ class ClickService {
   final List<AudioPlayer> _pool = [];
   int _poolIndex = 0;
   bool _initialized = false;
-  bool _enabled = true;
+  bool soundEnabled = true;
+  bool hapticEnabled = true;
 
-  bool get enabled => _enabled;
-  set enabled(bool val) => _enabled = val;
+  bool get enabled => soundEnabled || hapticEnabled;
+  set enabled(bool value) {
+    soundEnabled = value;
+    hapticEnabled = value;
+  }
 
   Future<void> init() async {
     if (_initialized) return;
@@ -23,7 +27,11 @@ class ClickService {
       final uri = Uri.dataFromBytes(clickBytes, mimeType: 'audio/wav');
 
       for (int i = 0; i < 3; i++) {
-        final player = AudioPlayer();
+        final player = AudioPlayer(
+          handleInterruptions: false,
+          androidApplyAudioAttributes: false,
+          handleAudioSessionActivation: false,
+        );
         await player.setAudioSource(AudioSource.uri(uri), preload: true);
         await player.setVolume(0.8);
         _pool.add(player);
@@ -35,9 +43,11 @@ class ClickService {
   }
 
   void playClick() {
-    if (!_enabled) return;
+    if (hapticEnabled) {
+      HapticFeedback.selectionClick();
+    }
 
-    HapticFeedback.selectionClick();
+    if (!soundEnabled) return;
 
     if (_initialized && _pool.isNotEmpty) {
       try {
@@ -50,6 +60,12 @@ class ClickService {
       }
     } else {
       SystemSound.play(SystemSoundType.click);
+    }
+  }
+
+  void playMediumImpact() {
+    if (hapticEnabled) {
+      HapticFeedback.mediumImpact();
     }
   }
 
