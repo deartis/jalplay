@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../models/song.dart';
 import '../providers/player_provider.dart';
+import '../providers/update_provider.dart';
 import '../screens/search_screen.dart';
 import '../services/click_service.dart';
 import '../services/intent_service.dart';
@@ -126,6 +127,7 @@ class _IpodBodyState extends State<IpodBody> {
     'Som de Clique',
     'Vibração',
     'Atualizar Biblioteca',
+    'Verificar Atualização',
     'Sobre',
     'Redefinir Ajustes',
   ];
@@ -678,6 +680,10 @@ class _IpodBodyState extends State<IpodBody> {
             _selectedIndex >= provider.songs.length) {
           break;
         }
+        if (provider.currentSong?.id == provider.songs[_selectedIndex].id &&
+            provider.isPlaying) {
+          break;
+        }
         provider.playSong(_selectedIndex);
       case MenuScreen.artists:
         if (provider.artists.isEmpty) break;
@@ -845,13 +851,43 @@ class _IpodBodyState extends State<IpodBody> {
       case 7: // Rescan Library
         provider.rescanLibrary();
         _navigateBack();
-      case 8: // About
+      case 8: // Check for Update
+        _checkForUpdateManually();
+      case 9: // About
         _navigateTo(MenuScreen.about);
-      case 9: // Reset Settings
+      case 10: // Reset Settings
         setState(() {
           _overlay = _OverlayType.confirmReset;
           _overlayPlaylistIndex = 0; // Default to 'Cancelar'
         });
+    }
+  }
+
+  Future<void> _checkForUpdateManually() async {
+    UpdateProvider? updater;
+    try {
+      updater = context.read<UpdateProvider>();
+    } catch (_) {
+      return;
+    }
+    _showToast('Verificando atualização...', icon: Icons.sync);
+    await updater.checkForUpdate(silent: false);
+    if (!mounted) return;
+    if (updater.availableUpdate != null) {
+      _showToast(
+        'Nova versão ${updater.availableUpdate!.version}!',
+        icon: Icons.system_update_alt,
+      );
+    } else if (updater.status == UpdateStatus.error) {
+      _showToast(
+        updater.errorMessage ?? 'Sem conexão',
+        icon: Icons.wifi_off,
+      );
+    } else {
+      _showToast(
+        'Já está atualizado (${updater.currentVersion})',
+        icon: Icons.check_circle_outline,
+      );
     }
   }
 
@@ -1606,7 +1642,7 @@ class _IpodBodyState extends State<IpodBody> {
                   ),
                   const SizedBox(height: 4),
                   Text(
-                    'v1.1.1',
+                    'v1.1.2',
                     style: TextStyle(
                       color: theme.subtitleColor,
                       fontSize: 10,

@@ -23,6 +23,8 @@ class UpdateProvider extends ChangeNotifier {
   String _currentVersion = UpdateService.fallbackVersion;
   bool _pendingCleanupOnResume = false;
   bool _initialized = false;
+  DateTime? _lastSuccessfulCheck;
+  static const Duration _resumeCheckCooldown = Duration(seconds: 60);
 
   UpdateProvider({UpdateService? service})
       : _service = service ?? UpdateService();
@@ -65,6 +67,7 @@ class UpdateProvider extends ChangeNotifier {
     }
     try {
       final info = await _service.checkForUpdate();
+      _lastSuccessfulCheck = DateTime.now();
       _availableUpdate = info;
       _status = info != null ? UpdateStatus.available : UpdateStatus.idle;
       _errorMessage = null;
@@ -146,7 +149,7 @@ class UpdateProvider extends ChangeNotifier {
   }
 
   /// Called when the app returns to the foreground after launching the system
-  /// installer or the "Install unknown apps" permission screen.
+  /// installer, the "Install unknown apps" permission screen, or normal resume.
   Future<void> onAppResumed() async {
     if (_status == UpdateStatus.permissionRequired &&
         _downloadedApkPath != null &&
@@ -163,6 +166,16 @@ class UpdateProvider extends ChangeNotifier {
         _status = UpdateStatus.available;
         _downloadProgress = 0.0;
         notifyListeners();
+      }
+      return;
+    }
+
+    // Periodically re-check when returning to the app if no update is shown yet.
+    if (_status == UpdateStatus.idle) {
+      final now = DateTime.now();
+      if (_lastSuccessfulCheck == null ||
+          now.difference(_lastSuccessfulCheck!) >= _resumeCheckCooldown) {
+        await checkForUpdate(silent: true);
       }
     }
   }

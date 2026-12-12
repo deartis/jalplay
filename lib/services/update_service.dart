@@ -35,7 +35,7 @@ typedef UpdateTempDirProvider = Future<Directory> Function();
 class UpdateService {
   static const String defaultOwner = 'deartis';
   static const String defaultRepo = 'jalplay';
-  static const String fallbackVersion = '1.1.1+3';
+  static const String fallbackVersion = '1.1.2+4';
   static const MethodChannel _channel = MethodChannel('com.jalplay/updater');
 
   final String owner;

@@ -321,7 +321,7 @@ void main() {
     await tester.tap(find.text('Configurações'));
     await tester.pumpAndSettle();
 
-    await tester.drag(find.byType(ListView), const Offset(0, -320));
+    await tester.drag(find.byType(ListView), const Offset(0, -380));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Redefinir Ajustes'));
     await tester.pumpAndSettle();
@@ -690,6 +690,18 @@ void main() {
     expect(harness.provider.isPlaying, isTrue);
     expect(find.text('Todas as Músicas'), findsOneWidget);
     expect(find.byKey(const Key('mini_player_bar')), findsOneWidget);
+
+    // Advance playback position and tap Alpha Song again -> should NOT restart
+    await harness.provider.seekTo(const Duration(seconds: 42));
+    await tester.pump();
+    await tester.tap(
+      find.descendant(
+        of: find.byType(ListView),
+        matching: find.text('Alpha Song'),
+      ),
+    );
+    await tester.pump();
+    expect(harness.provider.position, equals(const Duration(seconds: 42)));
 
     // Pause before opening NowPlaying so repeating animations don't spin on teardown
     await harness.provider.togglePlayPause();
