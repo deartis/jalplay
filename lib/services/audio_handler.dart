@@ -319,6 +319,25 @@ class JalPlayAudioHandler extends BaseAudioHandler
     }
   }
 
+  /// Updates the displayed title for a queued item and the active notification.
+  Future<void> updateMediaItemTitle(String mediaId, String newTitle) async {
+    final currentQueue = List<MediaItem>.from(queue.value);
+    var changed = false;
+    for (int i = 0; i < currentQueue.length; i++) {
+      if (currentQueue[i].id == mediaId) {
+        currentQueue[i] = currentQueue[i].copyWith(title: newTitle);
+        changed = true;
+      }
+    }
+    if (changed) {
+      queue.add(currentQueue);
+    }
+    final currentMedia = mediaItem.value;
+    if (currentMedia != null && currentMedia.id == mediaId) {
+      mediaItem.add(currentMedia.copyWith(title: newTitle));
+    }
+  }
+
   // ─── Public playback controls ───
 
   Future<void> setUserVolume(double volume) async {

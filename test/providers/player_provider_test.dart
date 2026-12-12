@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:jalplay/models/song.dart';
 import 'package:jalplay/providers/player_provider.dart';
 import 'package:jalplay/services/audio_handler.dart';
+import 'package:jalplay/services/media_file_service.dart';
 import 'package:just_audio/just_audio.dart' as ja;
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -549,4 +550,62 @@ void main() {
 
     provider.dispose();
   });
+
+  test('renameSongOnDevice and deleteSongFromDevice update library, queue, favorites, and playlists',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    final fakeMedia = _FakeMediaFileService();
+    final provider = PlayerProvider(
+      handler,
+      songLoader: (_) async => _sampleSongs(),
+      artworkLoader: (_) async => null,
+      tempDirProvider: () async => tempDir,
+      mediaFileService: fakeMedia,
+    );
+    provider.setHasPermissionForTest(true);
+    await provider.loadSongs();
+
+    final song = provider.songs.firstWhere((s) => s.id == 2);
+    await provider.toggleFavorite(2);
+    provider.createPlaylist('Favs');
+    provider.addSongToPlaylist('Favs', 2);
+    await provider.playSong(provider.songs.indexOf(song));
+    await Future<void>.delayed(Duration.zero);
+
+    final renamed = await provider.renameSongOnDevice(song, 'Nova Faixa');
+    expect(renamed, isTrue);
+    expect(fakeMedia.renamedIds, equals([2]));
+    expect(provider.songs.firstWhere((s) => s.id == 2).title, equals('Nova Faixa'));
+    expect(provider.currentSong?.title, equals('Nova Faixa'));
+    expect(handler.mediaItem.value?.title, equals('Nova Faixa'));
+
+    final deleted = await provider.deleteSongFromDevice(
+      provider.songs.firstWhere((s) => s.id == 2),
+    );
+    expect(deleted, isTrue);
+    expect(fakeMedia.deletedIds, equals([2]));
+    expect(provider.songs.any((s) => s.id == 2), isFalse);
+    expect(provider.currentQueue.any((s) => s.id == 2), isFalse);
+    expect(provider.isFavorite(2), isFalse);
+    expect(provider.getPlaylistSongs('Favs'), isEmpty);
+
+    provider.dispose();
+  });
+}
+
+class _FakeMediaFileService extends MediaFileService {
+  final List<int> deletedIds = [];
+  final List<int> renamedIds = [];
+
+  @override
+  Future<bool> deleteSong(int songId) async {
+    deletedIds.add(songId);
+    return true;
+  }
+
+  @override
+  Future<bool> renameSong(int songId, String newTitle) async {
+    renamedIds.add(songId);
+    return true;
+  }
 }

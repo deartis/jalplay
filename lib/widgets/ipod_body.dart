@@ -45,6 +45,8 @@ enum _OverlayType {
   renamePlaylist,
   playlistSongActions,
   queueSongActions,
+  renameSong,
+  confirmDeleteSong,
   confirmDeletePlaylist,
   confirmRemovePlaylistSong,
   confirmReset,
@@ -632,6 +634,18 @@ class _IpodBodyState extends State<IpodBody> {
       _selectQueueSongAction(_overlayPlaylistIndex, provider);
       return;
     }
+    if (_overlay == _OverlayType.renameSong) {
+      _confirmRenameSong(provider);
+      return;
+    }
+    if (_overlay == _OverlayType.confirmDeleteSong) {
+      if (_overlayPlaylistIndex == 1) {
+        _confirmDeleteSong(provider);
+      } else {
+        _dismissOverlay();
+      }
+      return;
+    }
     if (_overlay == _OverlayType.confirmDeletePlaylist) {
       if (_overlayPlaylistIndex == 1 && _playlistToDelete != null) {
         provider.deletePlaylist(_playlistToDelete!);
@@ -948,6 +962,13 @@ class _IpodBodyState extends State<IpodBody> {
         });
         return;
       }
+      if (_overlay == _OverlayType.renameSong) {
+        setState(() {
+          _overlay = _OverlayType.songActions;
+          _overlayPlaylistIndex = 0;
+        });
+        return;
+      }
       _dismissOverlay();
       return;
     }
@@ -963,6 +984,10 @@ class _IpodBodyState extends State<IpodBody> {
         'Tocar a Seguir',
         'Adicionar à Fila',
         'Adicionar à Playlist...',
+        if ((_overlaySong?.id ?? -1) >= 0) ...[
+          'Renomear Música',
+          'Excluir do Aparelho',
+        ],
       ];
 
   static const _playlistActions = ['Renomear', 'Excluir'];
@@ -1009,6 +1034,57 @@ class _IpodBodyState extends State<IpodBody> {
           _overlay = _OverlayType.playlistPicker;
           _overlayPlaylistIndex = 0;
         });
+      case 4: // Renomear Música
+        if (_overlaySong == null || _overlaySong!.id < 0) return;
+        _overlayTimer?.cancel();
+        _playlistNameController.text = _overlaySong!.title;
+        setState(() {
+          _createPlaylistName = _overlaySong!.title;
+          _overlay = _OverlayType.renameSong;
+        });
+      case 5: // Excluir do Aparelho
+        if (_overlaySong == null || _overlaySong!.id < 0) return;
+        _overlayTimer?.cancel();
+        setState(() {
+          _overlay = _OverlayType.confirmDeleteSong;
+          _overlayPlaylistIndex = 0;
+        });
+    }
+  }
+
+  Future<void> _confirmRenameSong(PlayerProvider provider) async {
+    final song = _overlaySong;
+    final newName = _createPlaylistName.trim();
+    if (song == null || newName.isEmpty) return;
+    _dismissOverlay();
+    final ok = await provider.renameSongOnDevice(song, newName);
+    if (!mounted) return;
+    _showToast(
+      ok ? 'Música renomeada' : 'Não foi possível renomear',
+      icon: ok ? Icons.edit : Icons.error_outline,
+    );
+  }
+
+  Future<void> _confirmDeleteSong(PlayerProvider provider) async {
+    final song = _overlaySong;
+    if (song == null) {
+      _dismissOverlay();
+      return;
+    }
+    _dismissOverlay();
+    final ok = await provider.deleteSongFromDevice(song);
+    if (!mounted) return;
+    if (ok) {
+      final maxIdx = _getMaxIndex(provider);
+      setState(() {
+        _selectedIndex = maxIdx <= 0 ? 0 : _selectedIndex.clamp(0, maxIdx);
+      });
+      if (_screen == MenuScreen.nowPlaying && provider.currentSong == null) {
+        _navigateBack();
+      }
+      _showToast('Música excluída', icon: Icons.delete_outline);
+    } else {
+      _showToast('Exclusão cancelada', icon: Icons.info_outline);
     }
   }
 
@@ -1171,12 +1247,14 @@ class _IpodBodyState extends State<IpodBody> {
         max = _playlistSongActions.length - 1;
       case _OverlayType.queueSongActions:
         max = _queueSongActions.length - 1;
+      case _OverlayType.confirmDeleteSong:
       case _OverlayType.confirmDeletePlaylist:
       case _OverlayType.confirmRemovePlaylistSong:
       case _OverlayType.confirmReset:
         max = 1;
       case _OverlayType.createPlaylist:
       case _OverlayType.renamePlaylist:
+      case _OverlayType.renameSong:
       case _OverlayType.none:
         return;
     }
@@ -1642,7 +1720,7 @@ class _IpodBodyState extends State<IpodBody> {
                   ),
                   const SizedBox(height: 4),
                   Text(
-                    'v1.1.2',
+                    'v1.2.0',
                     style: TextStyle(
                       color: theme.subtitleColor,
                       fontSize: 10,
@@ -1902,6 +1980,23 @@ class _IpodBodyState extends State<IpodBody> {
                                   items: _queueSongActions,
                                   onSelect: (i) =>
                                       _selectQueueSongAction(i, provider),
+                                ),
+                              if (_overlay == _OverlayType.renameSong)
+                                _buildTextInputOverlay(
+                                  theme: theme,
+                                  title: 'Renomear Música',
+                                  hintText: 'Novo nome da música',
+                                  submitLabel: 'SALVAR',
+                                  onSubmit: () => _confirmRenameSong(provider),
+                                ),
+                              if (_overlay == _OverlayType.confirmDeleteSong)
+                                _buildConfirmOverlay(
+                                  theme: theme,
+                                  message:
+                                      'Excluir "${_overlaySong?.title ?? ''}"\ndo aparelho?',
+                                  confirmLabel: 'Excluir',
+                                  onCancel: _dismissOverlay,
+                                  onConfirm: () => _confirmDeleteSong(provider),
                                 ),
                               if (_overlay == _OverlayType.confirmDeletePlaylist)
                                 _buildConfirmOverlay(

@@ -1,10 +1,15 @@
 package com.jalplay.jalplay
 
+import android.app.Activity
+import android.app.RecoverableSecurityException
+import android.content.ContentUris
+import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
 import androidx.core.content.FileProvider
@@ -14,10 +19,23 @@ import io.flutter.plugin.common.MethodChannel
 import java.io.File
 
 class MainActivity : AudioServiceActivity() {
+    companion object {
+        private const val REQ_DELETE_AUDIO = 4101
+        private const val REQ_WRITE_AUDIO = 4102
+        private const val REQ_DELETE_AUDIO_Q = 4103
+        private const val REQ_WRITE_AUDIO_Q = 4104
+    }
+
     private val intentChannelName = "com.jalplay/intent"
     private val updaterChannelName = "com.jalplay/updater"
+    private val mediaFilesChannelName = "com.jalplay/media_files"
+
     private var intentMethodChannel: MethodChannel? = null
     private var pendingAudioPayload: Map<String, String>? = null
+
+    private var pendingMediaResult: MethodChannel.Result? = null
+    private var pendingMediaUri: Uri? = null
+    private var pendingRenameTitle: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -85,6 +103,225 @@ class MainActivity : AudioServiceActivity() {
                 else -> result.notImplemented()
             }
         }
+
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            mediaFilesChannelName
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "deleteSong" -> {
+                    val id = (call.argument<Number>("id"))?.toLong()
+                    if (id == null || id < 0) {
+                        result.success(false)
+                        return@setMethodCallHandler
+                    }
+                    handleDeleteSong(id, result)
+                }
+                "renameSong" -> {
+                    val id = (call.argument<Number>("id"))?.toLong()
+                    val newTitle = call.argument<String>("newTitle")?.trim()
+                    if (id == null || id < 0 || newTitle.isNullOrEmpty()) {
+                        result.success(false)
+                        return@setMethodCallHandler
+                    }
+                    handleRenameSong(id, newTitle, result)
+                }
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    private fun handleDeleteSong(songId: Long, result: MethodChannel.Result) {
+        val uri = ContentUris.withAppendedId(
+            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+            songId
+        )
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val pendingIntent = MediaStore.createDeleteRequest(
+                    contentResolver,
+                    listOf(uri)
+                )
+                pendingMediaResult = result
+                pendingMediaUri = uri
+                startIntentSenderForResult(
+                    pendingIntent.intentSender,
+                    REQ_DELETE_AUDIO,
+                    null,
+                    0,
+                    0,
+                    0
+                )
+            } else {
+                val deleted = contentResolver.delete(uri, null, null) > 0
+                result.success(deleted)
+            }
+        } catch (e: SecurityException) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                e is RecoverableSecurityException
+            ) {
+                pendingMediaResult = result
+                pendingMediaUri = uri
+                startIntentSenderForResult(
+                    e.userAction.actionIntent.intentSender,
+                    REQ_DELETE_AUDIO_Q,
+                    null,
+                    0,
+                    0,
+                    0
+                )
+            } else {
+                result.success(false)
+            }
+        } catch (_: Exception) {
+            result.success(false)
+        }
+    }
+
+    private fun handleRenameSong(
+        songId: Long,
+        newTitle: String,
+        result: MethodChannel.Result
+    ) {
+        val uri = ContentUris.withAppendedId(
+            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+            songId
+        )
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val pendingIntent = MediaStore.createWriteRequest(
+                    contentResolver,
+                    listOf(uri)
+                )
+                pendingMediaResult = result
+                pendingMediaUri = uri
+                pendingRenameTitle = newTitle
+                startIntentSenderForResult(
+                    pendingIntent.intentSender,
+                    REQ_WRITE_AUDIO,
+                    null,
+                    0,
+                    0,
+                    0
+                )
+            } else {
+                result.success(applyMediaStoreRename(uri, newTitle))
+            }
+        } catch (e: SecurityException) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                e is RecoverableSecurityException
+            ) {
+                pendingMediaResult = result
+                pendingMediaUri = uri
+                pendingRenameTitle = newTitle
+                startIntentSenderForResult(
+                    e.userAction.actionIntent.intentSender,
+                    REQ_WRITE_AUDIO_Q,
+                    null,
+                    0,
+                    0,
+                    0
+                )
+            } else {
+                result.success(false)
+            }
+        } catch (_: Exception) {
+            result.success(false)
+        }
+    }
+
+    private fun applyMediaStoreRename(uri: Uri, rawTitle: String): Boolean {
+        val sanitizedTitle = rawTitle.replace(Regex("[/\\\\:*?\"<>|]"), "_").trim()
+        if (sanitizedTitle.isEmpty()) return false
+
+        var extension = ""
+        try {
+            contentResolver.query(
+                uri,
+                arrayOf(MediaStore.Audio.Media.DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(MediaStore.Audio.Media.DISPLAY_NAME)
+                    if (idx >= 0) {
+                        val currentName = cursor.getString(idx) ?: ""
+                        val dot = currentName.lastIndexOf('.')
+                        if (dot > 0 && dot < currentName.length - 1) {
+                            extension = currentName.substring(dot)
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // Proceed without extension if query fails
+        }
+
+        val newDisplayName = if (extension.isNotEmpty() &&
+            !sanitizedTitle.endsWith(extension, ignoreCase = true)
+        ) {
+            "$sanitizedTitle$extension"
+        } else {
+            sanitizedTitle
+        }
+
+        val values = ContentValues().apply {
+            put(MediaStore.Audio.Media.DISPLAY_NAME, newDisplayName)
+            put(MediaStore.Audio.Media.TITLE, sanitizedTitle)
+        }
+        return try {
+            contentResolver.update(uri, values, null, null) > 0
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        when (requestCode) {
+            REQ_DELETE_AUDIO -> {
+                val res = pendingMediaResult
+                clearPendingMediaOp()
+                res?.success(resultCode == Activity.RESULT_OK)
+                return
+            }
+            REQ_DELETE_AUDIO_Q -> {
+                val res = pendingMediaResult
+                val uri = pendingMediaUri
+                clearPendingMediaOp()
+                if (resultCode == Activity.RESULT_OK && uri != null) {
+                    val ok = try {
+                        contentResolver.delete(uri, null, null) > 0
+                    } catch (_: Exception) {
+                        false
+                    }
+                    res?.success(ok)
+                } else {
+                    res?.success(false)
+                }
+                return
+            }
+            REQ_WRITE_AUDIO, REQ_WRITE_AUDIO_Q -> {
+                val res = pendingMediaResult
+                val uri = pendingMediaUri
+                val title = pendingRenameTitle
+                clearPendingMediaOp()
+                if (resultCode == Activity.RESULT_OK && uri != null && !title.isNullOrEmpty()) {
+                    res?.success(applyMediaStoreRename(uri, title))
+                } else {
+                    res?.success(false)
+                }
+                return
+            }
+        }
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    private fun clearPendingMediaOp() {
+        pendingMediaResult = null
+        pendingMediaUri = null
+        pendingRenameTitle = null
     }
 
     private fun installApk(filePath: String): String {

@@ -12,6 +12,7 @@ import '../models/playlist.dart';
 import '../models/song.dart';
 import '../services/audio_handler.dart';
 import '../services/click_service.dart';
+import '../services/media_file_service.dart';
 
 export '../services/audio_handler.dart'
     show EqualizerPreset, equalizerPresetLabels;
@@ -44,6 +45,7 @@ class PlayerProvider extends ChangeNotifier {
   final SongLoader? _songLoader;
   final ArtworkLoader? _artworkLoader;
   final TempDirProvider _tempDirProvider;
+  final MediaFileService _mediaFileService;
 
   final List<StreamSubscription<dynamic>> _subs = [];
 
@@ -176,10 +178,12 @@ class PlayerProvider extends ChangeNotifier {
     SongLoader? songLoader,
     ArtworkLoader? artworkLoader,
     TempDirProvider? tempDirProvider,
+    MediaFileService? mediaFileService,
   })  : _audioQuery = audioQuery ?? OnAudioQuery(),
         _songLoader = songLoader,
         _artworkLoader = artworkLoader,
-        _tempDirProvider = tempDirProvider ?? getTemporaryDirectory {
+        _tempDirProvider = tempDirProvider ?? getTemporaryDirectory,
+        _mediaFileService = mediaFileService ?? MediaFileService() {
     _initListeners();
   }
 
@@ -920,6 +924,83 @@ class PlayerProvider extends ChangeNotifier {
     } catch (e) {
       debugPrint('Error saving favorites: $e');
     }
+  }
+
+  // ─── Device File Management (Delete / Rename) ───
+
+  Future<bool> deleteSongFromDevice(Song song) async {
+    if (song.id < 0) return false;
+    final deleted = await _mediaFileService.deleteSong(song.id);
+    if (!deleted) return false;
+
+    // Remove all occurrences of the deleted song from the active queue.
+    for (int i = _currentQueue.length - 1; i >= 0; i--) {
+      if (_currentQueue[i].id == song.id) {
+        await removeFromQueue(i);
+      }
+    }
+
+    _songs.removeWhere((s) => s.id == song.id);
+    _favoriteSongIds.remove(song.id);
+    _artworkCache.remove(song.id);
+    _playlists = _playlists
+        .map(
+          (pl) => pl.copyWith(
+            songIds: pl.songIds.where((id) => id != song.id).toList(),
+          ),
+        )
+        .toList();
+
+    notifyListeners();
+    await _savePrefs();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList(
+        'jalplay_favorites',
+        _favoriteSongIds.map((id) => id.toString()).toList(),
+      );
+    } catch (_) {}
+    return true;
+  }
+
+  Future<bool> renameSongOnDevice(Song song, String newTitle) async {
+    final trimmed = newTitle.trim();
+    if (song.id < 0 || trimmed.isEmpty) return false;
+    final renamed = await _mediaFileService.renameSong(song.id, trimmed);
+    if (!renamed) return false;
+
+    String? updatedData = song.data;
+    if (updatedData != null && updatedData.isNotEmpty) {
+      final dir = p.dirname(updatedData);
+      final ext = p.extension(updatedData);
+      final sanitized = trimmed.replaceAll(RegExp(r'[/\\:*?"<>|]'), '_');
+      final fileName =
+          ext.isNotEmpty && !sanitized.toLowerCase().endsWith(ext.toLowerCase())
+              ? '$sanitized$ext'
+              : sanitized;
+      updatedData = p.join(dir, fileName);
+    }
+
+    final updatedSong = song.copyWith(title: trimmed, data: updatedData);
+
+    for (int i = 0; i < _songs.length; i++) {
+      if (_songs[i].id == song.id) {
+        _songs[i] = updatedSong;
+      }
+    }
+    for (int i = 0; i < _currentQueue.length; i++) {
+      if (_currentQueue[i].id == song.id) {
+        _currentQueue[i] = updatedSong;
+      }
+    }
+
+    if (_sortField == SongSortField.title) {
+      _sortSongsList(_songs);
+    }
+
+    await _handler.updateMediaItemTitle(song.id.toString(), trimmed);
+    notifyListeners();
+    return true;
   }
 
   // ─── External Audio (ACTION_VIEW) ───

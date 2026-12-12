@@ -56,6 +56,27 @@ class Song {
     return '${minutes.toString().padLeft(2, '0')}:${seconds.toString().padLeft(2, '0')}';
   }
 
+  Song copyWith({
+    String? title,
+    String? artist,
+    String? album,
+    String? genre,
+    int? duration,
+    String? data,
+    int? albumId,
+  }) {
+    return Song(
+      id: id,
+      title: title ?? this.title,
+      artist: artist ?? this.artist,
+      album: album ?? this.album,
+      genre: genre ?? this.genre,
+      duration: duration ?? this.duration,
+      data: data ?? this.data,
+      albumId: albumId ?? this.albumId,
+    );
+  }
+
   @override
   String toString() => 'Song($title - $artist)';
 }
