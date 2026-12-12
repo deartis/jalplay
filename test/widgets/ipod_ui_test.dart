@@ -299,14 +299,11 @@ void main() {
     await tester.pump();
     expect(harness.provider.isFavorite(30), isTrue);
 
-    // Navigate back via MENU to main -> Música -> Todas as Músicas
+    // Navigate back via MENU to main -> Todas as Músicas (now index 0 on Main Menu)
     await tester.tapAt(wheelCenter + const Offset(0, -85)); // MENU -> Main
     await tester.pumpAndSettle();
 
-    await tester.tapAt(wheelCenter); // Enter Música
-    await tester.pumpAndSettle();
-
-    await tester.tapAt(wheelCenter); // Enter Todas as Músicas
+    await tester.tapAt(wheelCenter); // Enter Todas as Músicas directly
     await tester.pumpAndSettle();
 
     // Only 1 playing icon should exist (on Gamma Song), not on Beta Song (index 1)
@@ -316,15 +313,15 @@ void main() {
     expect(find.byIcon(Icons.volume_up), findsOneWidget);
 
     // Back to Main -> Configurações -> Redefinir Ajustes
-    await tester.tapAt(wheelCenter + const Offset(0, -85)); // Back to Música
-    await tester.pumpAndSettle();
     await tester.tapAt(wheelCenter + const Offset(0, -85)); // Back to Main
     await tester.pumpAndSettle();
 
+    await tester.ensureVisible(find.text('Configurações'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Configurações'));
     await tester.pumpAndSettle();
 
-    await tester.drag(find.byType(ListView), const Offset(0, -250));
+    await tester.drag(find.byType(ListView), const Offset(0, -320));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Redefinir Ajustes'));
     await tester.pumpAndSettle();
@@ -625,6 +622,8 @@ void main() {
     // Navigate back to Main -> Configurações
     await tester.tapAt(wheelCenter + const Offset(0, -85)); // MENU
     await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Configurações'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Configurações'));
     await tester.pumpAndSettle();
 
@@ -653,5 +652,52 @@ void main() {
 
     // Advance past toast & seek overlay timers
     await tester.pump(const Duration(seconds: 6));
+  });
+
+  testWidgets(
+      'Todas as Músicas plays without leaving screen, mini-player opens NowPlaying, and StartupScreen.allSongs works',
+      (tester) async {
+    final harness = await _TestHarness.create();
+    addTearDown(harness.dispose);
+
+    harness.provider.setStartupScreen(StartupScreen.allSongs);
+
+    await tester.pumpWidget(
+      ChangeNotifierProvider<PlayerProvider>.value(
+        value: harness.provider,
+        child: const MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 420,
+              height: 820,
+              child: IpodBody(),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    // Starts directly on Todas as Músicas per StartupScreen.allSongs
+    expect(find.text('Todas as Músicas'), findsOneWidget);
+
+    // Tap Alpha Song -> starts playing AND stays on Todas as Músicas
+    await tester.tap(find.text('Alpha Song'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    expect(harness.provider.currentSong?.id, equals(10));
+    expect(harness.provider.isPlaying, isTrue);
+    expect(find.text('Todas as Músicas'), findsOneWidget);
+    expect(find.byKey(const Key('mini_player_bar')), findsOneWidget);
+
+    // Pause before opening NowPlaying so repeating animations don't spin on teardown
+    await harness.provider.togglePlayPause();
+    await tester.pump();
+
+    // Tapping mini-player opens NowPlaying (album art screen)
+    await tester.tap(find.byKey(const Key('mini_player_bar')));
+    await tester.pumpAndSettle();
+    expect(find.text('Tocando Agora'), findsOneWidget);
   });
 }

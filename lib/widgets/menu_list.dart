@@ -10,6 +10,7 @@ class MenuList extends StatefulWidget {
   final int selectedIndex;
   final Function(int) onSelect;
   final bool Function(int)? isPlaying;
+  final VoidCallback? onMiniPlayerTap;
 
   const MenuList({
     super.key,
@@ -19,6 +20,7 @@ class MenuList extends StatefulWidget {
     required this.selectedIndex,
     required this.onSelect,
     this.isPlaying,
+    this.onMiniPlayerTap,
   });
 
   @override
@@ -194,40 +196,53 @@ class _MenuListState extends State<MenuList> {
 
             // Bottom mini player bar
             if (provider.currentSong != null)
-              Container(
-                height: 20,
-                color: theme.darkAccent,
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-                child: Row(
-                  children: [
-                    Icon(
-                      provider.isPlaying ? Icons.pause : Icons.play_arrow,
-                      color: theme.accent,
-                      size: 10,
-                    ),
-                    const SizedBox(width: 4),
-                    Expanded(
-                      child: Text(
-                        provider.currentSong!.title,
-                        style: TextStyle(
-                          color: theme.accent,
-                          fontSize: 8,
-                          fontFamily: 'monospace',
+              GestureDetector(
+                key: const Key('mini_player_bar'),
+                behavior: HitTestBehavior.opaque,
+                onTap: widget.onMiniPlayerTap,
+                child: Container(
+                  height: 22,
+                  color: theme.darkAccent,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  child: Row(
+                    children: [
+                      Icon(
+                        provider.isPlaying ? Icons.pause : Icons.play_arrow,
+                        color: theme.accent,
+                        size: 10,
+                      ),
+                      const SizedBox(width: 4),
+                      Expanded(
+                        child: Text(
+                          provider.currentSong!.title,
+                          style: TextStyle(
+                            color: theme.accent,
+                            fontSize: 8,
+                            fontFamily: 'monospace',
+                          ),
+                          overflow: TextOverflow.ellipsis,
                         ),
-                        overflow: TextOverflow.ellipsis,
                       ),
-                    ),
-                    // Progress dot
-                    SizedBox(
-                      width: 40,
-                      height: 3,
-                      child: LinearProgressIndicator(
-                        value: provider.progress,
-                        backgroundColor: theme.screenBg,
-                        valueColor: AlwaysStoppedAnimation(theme.primary),
+                      // Progress bar
+                      SizedBox(
+                        width: 36,
+                        height: 3,
+                        child: LinearProgressIndicator(
+                          value: provider.progress,
+                          backgroundColor: theme.screenBg,
+                          valueColor: AlwaysStoppedAnimation(theme.primary),
+                        ),
                       ),
-                    ),
-                  ],
+                      if (widget.onMiniPlayerTap != null) ...[
+                        const SizedBox(width: 4),
+                        Icon(
+                          Icons.album,
+                          color: theme.accent,
+                          size: 11,
+                        ),
+                      ],
+                    ],
+                  ),
                 ),
               ),
           ],

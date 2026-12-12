@@ -100,6 +100,7 @@ class _IpodBodyState extends State<IpodBody> {
   Timer? _overlayTimer;
 
   final List<String> _mainMenuItems = [
+    'Todas as Músicas',
     'Música',
     'Buscar',
     'Tocando Agora',
@@ -117,6 +118,7 @@ class _IpodBodyState extends State<IpodBody> {
     'Playlists',
   ];
   final List<String> _settingsMenuItems = [
+    'Tela Inicial',
     'Temporizador',
     'Equalizador',
     'Ordenar',
@@ -129,6 +131,7 @@ class _IpodBodyState extends State<IpodBody> {
   ];
 
   final Map<String, List<String>> _settingsOptions = {
+    'startupScreen': startupScreenLabels,
     'sleepTimer': sleepTimerLabels,
     'equalizer': equalizerPresetLabels,
     'sorting': sortFieldLabels,
@@ -148,14 +151,25 @@ class _IpodBodyState extends State<IpodBody> {
   @override
   void initState() {
     super.initState();
-    _playerProvider = context.read<PlayerProvider>();
-    _playerProvider?.addListener(_onPlayerProviderChanged);
-    _lastSongId = _playerProvider?.currentSong?.id;
+    final provider = context.read<PlayerProvider>();
+    _playerProvider = provider;
+    provider.addListener(_onPlayerProviderChanged);
+    _lastSongId = provider.currentSong?.id;
 
-    // Restore initial screen if there's a saved song
-    if (_playerProvider?.currentSong != null) {
-      _screen = MenuScreen.nowPlaying;
-      _history.add(MenuScreen.main);
+    // Restore initial screen according to user preference
+    switch (provider.startupScreen) {
+      case StartupScreen.allSongs:
+        _screen = MenuScreen.allSongs;
+        _history.add(MenuScreen.main);
+        _selectedIndex =
+            _getInitialSelectedIndexForScreen(MenuScreen.allSongs, provider);
+      case StartupScreen.nowPlaying:
+        if (provider.currentSong != null) {
+          _screen = MenuScreen.nowPlaying;
+          _history.add(MenuScreen.main);
+        }
+      case StartupScreen.mainMenu:
+        _screen = MenuScreen.main;
     }
 
     _listenExternalAudioIntents();
@@ -659,8 +673,12 @@ class _IpodBodyState extends State<IpodBody> {
       case MenuScreen.music:
         _selectMusicMenuItem(_selectedIndex);
       case MenuScreen.allSongs:
+        if (provider.songs.isEmpty ||
+            _selectedIndex < 0 ||
+            _selectedIndex >= provider.songs.length) {
+          break;
+        }
         provider.playSong(_selectedIndex);
-        _navigateTo(MenuScreen.nowPlaying);
       case MenuScreen.artists:
         if (provider.artists.isEmpty) break;
         _selectedArtist = provider.artists[_selectedIndex];
@@ -753,19 +771,21 @@ class _IpodBodyState extends State<IpodBody> {
   void _selectMainMenuItem(int index, PlayerProvider provider) {
     switch (index) {
       case 0:
-        _navigateTo(MenuScreen.music);
+        _navigateTo(MenuScreen.allSongs);
       case 1:
+        _navigateTo(MenuScreen.music);
+      case 2:
         _searchResultsCount = 0;
         _navigateTo(MenuScreen.search);
-      case 2:
+      case 3:
         if (provider.currentSong != null) {
           _navigateTo(MenuScreen.nowPlaying);
         }
-      case 3:
-        _navigateTo(MenuScreen.queue);
       case 4:
-        _navigateTo(MenuScreen.settings);
+        _navigateTo(MenuScreen.queue);
       case 5:
+        _navigateTo(MenuScreen.settings);
+      case 6:
         provider.shutdown();
     }
   }
@@ -793,38 +813,41 @@ class _IpodBodyState extends State<IpodBody> {
 
   void _selectSettingsMenuItem(int index, PlayerProvider provider) {
     switch (index) {
-      case 0: // Sleep Timer
+      case 0: // Startup Screen
+        _settingsCategory = 'startupScreen';
+        _navigateTo(MenuScreen.settingsOptions);
+      case 1: // Sleep Timer
         _settingsCategory = 'sleepTimer';
         _navigateTo(MenuScreen.settingsOptions);
-      case 1: // Equalizer
+      case 2: // Equalizer
         _settingsCategory = 'equalizer';
         _navigateTo(MenuScreen.settingsOptions);
-      case 2: // Sorting
+      case 3: // Sorting
         _settingsCategory = 'sorting';
         _navigateTo(MenuScreen.settingsOptions);
-      case 3: // Theme
+      case 4: // Theme
         _settingsCategory = 'ipodTheme';
         _navigateTo(MenuScreen.settingsOptions);
-      case 4: // Click Sound toggle
+      case 5: // Click Sound toggle
         final next = !provider.clickSoundEnabled;
         provider.setClickSoundEnabled(next);
         _showToast(
           next ? 'Som de clique: Ligado' : 'Som de clique: Desligado',
           icon: next ? Icons.volume_up : Icons.volume_off,
         );
-      case 5: // Haptic Vibration toggle
+      case 6: // Haptic Vibration toggle
         final next = !provider.hapticEnabled;
         provider.setHapticEnabled(next);
         _showToast(
           next ? 'Vibração: Ligada' : 'Vibração: Desligada',
           icon: Icons.vibration,
         );
-      case 6: // Rescan Library
+      case 7: // Rescan Library
         provider.rescanLibrary();
         _navigateBack();
-      case 7: // About
+      case 8: // About
         _navigateTo(MenuScreen.about);
-      case 8: // Reset Settings
+      case 9: // Reset Settings
         setState(() {
           _overlay = _OverlayType.confirmReset;
           _overlayPlaylistIndex = 0; // Default to 'Cancelar'
@@ -834,6 +857,8 @@ class _IpodBodyState extends State<IpodBody> {
 
   void _selectSettingsOption(int index, PlayerProvider provider) {
     switch (_settingsCategory) {
+      case 'startupScreen':
+        provider.setStartupScreen(StartupScreen.values[index]);
       case 'sleepTimer':
         provider.setSleepTimer(SleepTimerDuration.values[index]);
       case 'equalizer':
@@ -1125,8 +1150,17 @@ class _IpodBodyState extends State<IpodBody> {
     });
   }
 
+  void _openNowPlaying() {
+    final provider = context.read<PlayerProvider>();
+    if (provider.currentSong != null) {
+      _navigateTo(MenuScreen.nowPlaying);
+    }
+  }
+
   int _selectedOptionIndex(PlayerProvider provider) {
     switch (_settingsCategory) {
+      case 'startupScreen':
+        return StartupScreen.values.indexOf(provider.startupScreen);
       case 'sleepTimer':
         return SleepTimerDuration.values.indexOf(provider.sleepTimer);
       case 'equalizer':
@@ -1152,6 +1186,7 @@ class _IpodBodyState extends State<IpodBody> {
             setState(() => _selectedIndex = i);
             _onCenterPress();
           },
+          onMiniPlayerTap: _openNowPlaying,
         );
 
       case MenuScreen.music:
@@ -1164,6 +1199,7 @@ class _IpodBodyState extends State<IpodBody> {
             setState(() => _selectedIndex = i);
             _onCenterPress();
           },
+          onMiniPlayerTap: _openNowPlaying,
         );
 
       case MenuScreen.allSongs:
@@ -1181,6 +1217,7 @@ class _IpodBodyState extends State<IpodBody> {
               i < provider.songs.length &&
               provider.currentSong?.id == provider.songs[i].id &&
               provider.isPlaying,
+          onMiniPlayerTap: _openNowPlaying,
         );
 
       case MenuScreen.artists:
@@ -1458,6 +1495,11 @@ class _IpodBodyState extends State<IpodBody> {
     final provider = context.read<PlayerProvider>();
     final items = List<String>.from(_settingsMenuItems);
 
+    // Show startup screen preference
+    final startupIdx = StartupScreen.values.indexOf(provider.startupScreen);
+    items[0] =
+        'Tela Inicial (${startupScreenLabels[startupIdx >= 0 ? startupIdx : 0]})';
+
     // Show sleep timer status
     if (provider.isSleepTimerActive) {
       final mins = switch (provider.sleepTimer) {
@@ -1466,24 +1508,24 @@ class _IpodBodyState extends State<IpodBody> {
         SleepTimerDuration.sixty => 60,
         _ => 0,
       };
-      items[0] = 'Temporizador ($mins min)';
+      items[1] = 'Temporizador ($mins min)';
     }
 
     // Show current equalizer preset
     final eqIdx = EqualizerPreset.values.indexOf(provider.equalizerPreset);
-    items[1] = 'Equalizador (${equalizerPresetLabels[eqIdx >= 0 ? eqIdx : 0]})';
+    items[2] = 'Equalizador (${equalizerPresetLabels[eqIdx >= 0 ? eqIdx : 0]})';
 
     // Show current sort
-    items[2] = 'Ordenar (${sortFieldLabels[SongSortField.values.indexOf(provider.sortField)]})';
+    items[3] = 'Ordenar (${sortFieldLabels[SongSortField.values.indexOf(provider.sortField)]})';
 
     // Show current theme
     final themeLabels = _settingsOptions['ipodTheme']!;
     final themeIdx = _themeKeys.indexOf(provider.ipodTheme);
-    items[3] = 'Tema do iPod (${themeLabels[themeIdx >= 0 ? themeIdx : 0]})';
+    items[4] = 'Tema do iPod (${themeLabels[themeIdx >= 0 ? themeIdx : 0]})';
 
     // Show click sound & vibration toggles
-    items[4] = 'Som de Clique (${provider.clickSoundEnabled ? 'Ligado' : 'Desligado'})';
-    items[5] = 'Vibração (${provider.hapticEnabled ? 'Ligada' : 'Desligada'})';
+    items[5] = 'Som de Clique (${provider.clickSoundEnabled ? 'Ligado' : 'Desligado'})';
+    items[6] = 'Vibração (${provider.hapticEnabled ? 'Ligada' : 'Desligada'})';
 
     return MenuList(
       key: const ValueKey('settings'),
@@ -1494,11 +1536,13 @@ class _IpodBodyState extends State<IpodBody> {
         setState(() => _selectedIndex = i);
         _onCenterPress();
       },
+      onMiniPlayerTap: _openNowPlaying,
     );
   }
 
   Widget _buildSettingsOptions(PlayerProvider provider) {
     const categoryTitles = {
+      'startupScreen': 'Tela Inicial',
       'sleepTimer': 'Temporizador',
       'equalizer': 'Equalizador',
       'sorting': 'Ordenar',
@@ -1562,7 +1606,7 @@ class _IpodBodyState extends State<IpodBody> {
                   ),
                   const SizedBox(height: 4),
                   Text(
-                    'v1.1.0',
+                    'v1.1.1',
                     style: TextStyle(
                       color: theme.subtitleColor,
                       fontSize: 10,

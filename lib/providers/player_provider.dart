@@ -24,8 +24,15 @@ enum SleepTimerDuration { off, fifteen, thirty, sixty }
 
 enum SongSortField { title, artist, album }
 
+enum StartupScreen { nowPlaying, allSongs, mainMenu }
+
 const sleepTimerLabels = ['Desligado', '15 min', '30 min', '60 min'];
 const sortFieldLabels = ['Título', 'Artista', 'Álbum'];
+const startupScreenLabels = [
+  'Tocando Agora',
+  'Todas as Músicas',
+  'Menu Principal',
+];
 
 typedef SongLoader = Future<List<Song>> Function(SongSortField sortField);
 typedef ArtworkLoader = Future<Uint8List?> Function(int songId);
@@ -69,6 +76,7 @@ class PlayerProvider extends ChangeNotifier {
   EqualizerPreset _equalizerPreset = EqualizerPreset.off;
   bool _clickSoundEnabled = true;
   bool _hapticEnabled = true;
+  StartupScreen _startupScreen = StartupScreen.nowPlaying;
 
   // Playlists
   List<Playlist> _playlists = [];
@@ -101,9 +109,16 @@ class PlayerProvider extends ChangeNotifier {
   EqualizerPreset get equalizerPreset => _equalizerPreset;
   bool get clickSoundEnabled => _clickSoundEnabled;
   bool get hapticEnabled => _hapticEnabled;
+  StartupScreen get startupScreen => _startupScreen;
 
   void setIpodTheme(String theme) {
     _ipodTheme = theme;
+    notifyListeners();
+    _savePrefs();
+  }
+
+  void setStartupScreen(StartupScreen screen) {
+    _startupScreen = screen;
     notifyListeners();
     _savePrefs();
   }
@@ -349,6 +364,7 @@ class PlayerProvider extends ChangeNotifier {
     _equalizerPreset = EqualizerPreset.off;
     _clickSoundEnabled = true;
     _hapticEnabled = true;
+    _startupScreen = StartupScreen.nowPlaying;
     ClickService().soundEnabled = true;
     ClickService().hapticEnabled = true;
 
@@ -978,6 +994,7 @@ class PlayerProvider extends ChangeNotifier {
       await prefs.setString('jalplay_equalizer', _equalizerPreset.name);
       await prefs.setBool('jalplay_click_sound', _clickSoundEnabled);
       await prefs.setBool('jalplay_haptic', _hapticEnabled);
+      await prefs.setString('jalplay_startup_screen', _startupScreen.name);
       await prefs.setString(
         'jalplay_playlists',
         Playlist.encodeList(_playlists),
@@ -1024,6 +1041,14 @@ class PlayerProvider extends ChangeNotifier {
       _hapticEnabled = prefs.getBool('jalplay_haptic') ?? true;
       ClickService().soundEnabled = _clickSoundEnabled;
       ClickService().hapticEnabled = _hapticEnabled;
+
+      final savedStartup = prefs.getString('jalplay_startup_screen');
+      if (savedStartup != null) {
+        _startupScreen = StartupScreen.values.firstWhere(
+          (e) => e.name == savedStartup,
+          orElse: () => StartupScreen.nowPlaying,
+        );
+      }
 
       final savedPlaylists = prefs.getString('jalplay_playlists');
       if (savedPlaylists != null && savedPlaylists.isNotEmpty) {
