@@ -2,7 +2,7 @@ name: jalplay
 description: "JAL Play - Reprodutor de MP3 clássico estilo iPod para Android"
 publish_to: "none"
 
-version: 1.2.0+5
+version: 1.2.1+6
 
 environment:
   sdk: ^3.11.0
